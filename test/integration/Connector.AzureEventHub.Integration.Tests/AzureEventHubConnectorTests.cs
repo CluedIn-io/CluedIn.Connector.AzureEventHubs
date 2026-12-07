@@ -203,6 +203,7 @@ namespace CluedIn.Connector.AzureEventHub.Integration.Tests
   ""TimeStamp"": ""2023-05-15T09:17:00+00:00"",
   ""Epoch"": 1684142220,
   ""VersionChangeType"": ""Changed"",
+  ""TargetName"": ""test_container"",
   ""Data"": {{
     ""user.lastName"": ""Picard"",
     ""Name"": ""Jean Luc Picard"",
