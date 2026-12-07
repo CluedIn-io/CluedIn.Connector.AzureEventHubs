@@ -23,7 +23,7 @@ namespace CluedIn.Connector.AzureEventHub.Connector
 
         private readonly IClockService _clockService;
 
-        private readonly PartitionedBuffer<AzureEventHubConnectorJobData, EventData> _buffer;
+        private readonly PartitionedBuffer<StreamBufferPartition, EventData> _buffer;
 
         public AzureEventHubConnector(ILogger<AzureEventHubConnector> logger, IClockService clockService)
             : base(AzureEventHubConstants.ProviderId)
@@ -40,7 +40,7 @@ namespace CluedIn.Connector.AzureEventHub.Connector
             // buffer could never fill by count (no 51st concurrent caller could ever arrive) and every flush would
             // fall back to the 10s idle timeout, collapsing throughput. BatchSize (see Flush) only subdivides
             // what this buffer already collected, so it can be configured independently without this risk.
-            _buffer = new PartitionedBuffer<AzureEventHubConnectorJobData, EventData>(
+            _buffer = new PartitionedBuffer<StreamBufferPartition, EventData>(
                 AzureEventHubConstants.DefaultFlushSize,
                 AzureEventHubConstants.FlushTimeoutMilliseconds,
                 Flush);
@@ -54,23 +54,26 @@ namespace CluedIn.Connector.AzureEventHub.Connector
         }
 
         // Keyed by (ConnectionString, Name) rather than the full AzureEventHubConnectorJobData: those two fields
-        // are all that determine which physical Event Hub connection/producer client is needed. JobData's
-        // Equals/GetHashCode also include CombineMessages/BatchSize (it doubles as the buffer partition key,
-        // where that inclusion is required so setting changes get picked up). Keying this cache on the full
-        // JobData instead would mean routinely tuning BatchSize/CombineMessages leaks a producer client - and
-        // its underlying AMQP connection - on every change, since nothing here ever evicts or disposes a
-        // superseded cache entry.
+        // are all that determine which physical Event Hub connection/producer client is needed, so streams that
+        // share an export target also share its client. JobData's Equals/GetHashCode also include
+        // CombineMessages/BatchSize (it is part of the buffer partition key, see StreamBufferPartition, where
+        // that inclusion is required so setting changes get picked up). Keying this cache on the full JobData
+        // or the partition instead would mean routinely tuning BatchSize/CombineMessages, or adding streams,
+        // leaks a producer client - and its underlying AMQP connection - since nothing here ever evicts or
+        // disposes a superseded cache entry.
         private readonly Dictionary<(string ConnectionString, string Name), EventHubProducerClient> _cache = new();
 
         // PartitionedBuffer flushes each partition independently, so Flush can run concurrently for different
-        // partitions (e.g. two connector configurations sharing this connector instance). _cache is a plain
+        // partitions (e.g. two streams sharing this connector instance). _cache is a plain
         // Dictionary, so concurrent reads/writes across those flushes can corrupt its internal state or throw.
         // Guards only the dictionary access itself, never an await, so concurrent sends to different clients
         // are unaffected.
         private readonly object _cacheLock = new();
 
-        private async Task Flush(AzureEventHubConnectorJobData configuration, EventData[] eventData)
+        private async Task Flush(StreamBufferPartition partition, EventData[] eventData)
         {
+            var configuration = partition.Configuration;
+
             if (eventData == null)
             {
                 return;
@@ -274,6 +277,33 @@ namespace CluedIn.Connector.AzureEventHub.Connector
         {
             var providerDefinitionId = streamModel.ConnectorProviderDefinitionId!.Value;
 
+            var eventData = CreateEventData(streamModel, connectorEntityData);
+
+            var config = await GetAuthenticationDetails(executionContext, providerDefinitionId);
+            var configuration = config.Authentication.ToDictionary(x => x.Key, x => x.Value);
+            if (streamModel.ConnectorProperties != null)
+                configuration.AddRange(streamModel.ConnectorProperties);
+            var partition = new StreamBufferPartition(streamModel.Id, new AzureEventHubConnectorJobData(configuration));
+
+            try
+            {
+                await _buffer.Add(partition, eventData);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning("[AzureEventHub] {message}", ex.Message);
+
+                return SaveResult.ReQueue;
+            }
+
+            return new SaveResult(SaveResultState.Success);
+        }
+
+        // Serializes one record into the Event Hub message body. In event mode (the only mode this connector
+        // supports, see GetSupportedModes) the record is wrapped with TimeStamp/Epoch/VersionChangeType and the
+        // stream's TargetName, so consumers reading several streams from one Event Hub can tell them apart.
+        internal EventData CreateEventData(IReadOnlyStreamModel streamModel, IReadOnlyConnectorEntityData connectorEntityData)
+        {
             // matching output format of previous version of the connector
             var data = connectorEntityData.Properties.ToDictionary(x => x.Name, x => x.Value);
             data.Add("Id", connectorEntityData.EntityId);
@@ -312,6 +342,7 @@ namespace CluedIn.Connector.AzureEventHub.Connector
                     { "TimeStamp", _clockService.Now },
                     { "Epoch", _clockService.Now.ToUnixTimeSeconds() },
                     { "VersionChangeType", connectorEntityData.ChangeType.ToString() },
+                    { "TargetName", streamModel.ContainerName },
                     { "Data", data }
                 };
 
@@ -322,32 +353,13 @@ namespace CluedIn.Connector.AzureEventHub.Connector
                 data.Add("ChangeType", connectorEntityData.ChangeType.ToString());
             }
 
-            var eventData = new EventData(Encoding.UTF8.GetBytes(JsonUtility.Serialize(data,
+            return new EventData(Encoding.UTF8.GetBytes(JsonUtility.Serialize(data,
                 new JsonSerializer
                 {
                     Formatting = Formatting.Indented,
                     TypeNameHandling = TypeNameHandling.None, // don't want to expose our internal class names
                 }))
             );
-
-            var config = await GetAuthenticationDetails(executionContext, providerDefinitionId);
-            var configuration = config.Authentication.ToDictionary(x => x.Key, x => x.Value);
-            if (streamModel.ConnectorProperties != null)
-                configuration.AddRange(streamModel.ConnectorProperties);
-            var configurations = new AzureEventHubConnectorJobData(configuration);
-
-            try
-            {
-                await _buffer.Add(configurations, eventData);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning("[AzureEventHub] {message}", ex.Message);
-
-                return SaveResult.ReQueue;
-            }
-
-            return new SaveResult(SaveResultState.Success);
         }
 
         public override Task<ConnectorLatestEntityPersistInfo> GetLatestEntityPersistInfo(ExecutionContext executionContext, IReadOnlyStreamModel streamModel, Guid entityId)
