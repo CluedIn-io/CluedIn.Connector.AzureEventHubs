@@ -6,6 +6,7 @@ using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Azure.Messaging.EventHubs;
 using Azure.Messaging.EventHubs.Producer;
+using CluedIn.Connector.AzureEventHub.Outbox;
 using CluedIn.Connector.AzureEventHub.Services;
 using CluedIn.Core;
 using CluedIn.Core.Connectors;
@@ -23,7 +24,13 @@ namespace CluedIn.Connector.AzureEventHub.Connector
 
         private readonly IClockService _clockService;
 
+        // Streams that don't combine messages - and combined streams when no StreamCache connection string is
+        // configured - go through this in-memory buffer. Combined streams normally go through the outbox instead.
         private readonly PartitionedBuffer<StreamBufferPartition, EventData> _buffer;
+
+        private IEventHubSender _clients = EventHubClientPool.Shared;
+
+        private IEventHubOutbox _outbox;
 
         public AzureEventHubConnector(ILogger<AzureEventHubConnector> logger, IClockService clockService)
             : base(AzureEventHubConstants.ProviderId)
@@ -39,7 +46,8 @@ namespace CluedIn.Connector.AzureEventHub.Connector
             // that method. The ceiling itself must stay at/below the prefetch count: if it could exceed it, the
             // buffer could never fill by count (no 51st concurrent caller could ever arrive) and every flush would
             // fall back to the 10s idle timeout, collapsing throughput. BatchSize (see Flush) only subdivides
-            // what this buffer already collected, so it can be configured independently without this risk.
+            // what this buffer already collected. Combined streams avoid this cap altogether by writing to the
+            // StreamCache outbox (see EventHubOutboxDrainer) rather than waiting on this buffer.
             _buffer = new PartitionedBuffer<StreamBufferPartition, EventData>(
                 AzureEventHubConstants.DefaultFlushSize,
                 AzureEventHubConstants.FlushTimeoutMilliseconds,
@@ -53,141 +61,94 @@ namespace CluedIn.Connector.AzureEventHub.Connector
             _buffer.Dispose();
         }
 
-        // Keyed by (ConnectionString, Name) rather than the full AzureEventHubConnectorJobData: those two fields
-        // are all that determine which physical Event Hub connection/producer client is needed, so streams that
-        // share an export target also share its client. JobData's Equals/GetHashCode also include
-        // CombineMessages/BatchSize (it is part of the buffer partition key, see StreamBufferPartition, where
-        // that inclusion is required so setting changes get picked up). Keying this cache on the full JobData
-        // or the partition instead would mean routinely tuning BatchSize/CombineMessages, or adding streams,
-        // leaks a producer client - and its underlying AMQP connection - since nothing here ever evicts or
-        // disposes a superseded cache entry.
-        private readonly Dictionary<(string ConnectionString, string Name), EventHubProducerClient> _cache = new();
+        // Settable for tests.
+        internal IEventHubOutbox Outbox
+        {
+            get => _outbox;
+            set => _outbox = value;
+        }
 
-        // PartitionedBuffer flushes each partition independently, so Flush can run concurrently for different
-        // partitions (e.g. two streams sharing this connector instance). _cache is a plain
-        // Dictionary, so concurrent reads/writes across those flushes can corrupt its internal state or throw.
-        // Guards only the dictionary access itself, never an await, so concurrent sends to different clients
-        // are unaffected.
-        private readonly object _cacheLock = new();
+        // Settable for tests, so the in-memory buffer doesn't try to reach a real Event Hub.
+        internal IEventHubSender Sender
+        {
+            get => _clients;
+            set => _clients = value;
+        }
+
+        // The outbox for combined streams, or null if the component hasn't registered one (no StreamCache
+        // connection string configured).
+        private IEventHubOutbox GetOutbox(ExecutionContext executionContext)
+        {
+            if (_outbox == null)
+            {
+                // Resolved lazily rather than injected, and looked up again until found: the component registers the
+                // outbox in its Start(), which isn't guaranteed to run before this connector is first created.
+                var container = executionContext.ApplicationContext.Container;
+                if (container.Kernel.HasComponent(typeof(IEventHubOutbox)))
+                {
+                    _outbox = container.Resolve<IEventHubOutbox>();
+                }
+            }
+
+            return _outbox;
+        }
 
         private async Task Flush(StreamBufferPartition partition, EventData[] eventData)
         {
             var configuration = partition.Configuration;
 
-            if (eventData == null)
+            if (eventData == null || eventData.Length == 0)
             {
                 return;
             }
 
-            if (eventData.Length == 0)
+            if (configuration.CombineMessages)
             {
-                return;
-            }
-
-            var clientKey = (configuration.ConnectionString, configuration.Name);
-
-            EventHubProducerClient client;
-            lock (_cacheLock)
-            {
-                if (!_cache.TryGetValue(clientKey, out client))
+                // Each chunk must be its own Event Hub batch. Collecting every chunk into one array and handing it
+                // to a single SendAsync call would pack multiple already-near-the-cap combined messages into one
+                // physical batch, which can exceed Event Hub's real per-batch size limit even though every
+                // individual chunk stayed under the max message size.
+                foreach (var chunk in Chunk(eventData, configuration.BatchSize, configuration.MaxMessageBytes))
                 {
-                    _cache.Add(clientKey, client = new EventHubProducerClient(configuration.ConnectionString, configuration.Name));
+                    await _clients.SendAsync(configuration, new[] { CombineEventData(chunk) });
                 }
             }
-
-            try
+            else
             {
-                if (configuration.CombineMessages)
-                {
-                    // Each chunk must be its own Event Hub batch. Collecting every chunk into one array and
-                    // handing it to a single SendAsync call would pack multiple already-near-the-cap combined
-                    // messages into one physical batch, which can exceed Event Hub's real per-batch size limit
-                    // even though every individual chunk stayed under MaxCombinedMessageBytes.
-                    foreach (var chunk in Chunk(eventData, configuration.BatchSize))
-                    {
-                        await client.SendAsync(new[] { CombineEventData(chunk) });
-                    }
-                }
-                else
-                {
-                    await client.SendAsync(eventData);
-                }
-            }
-            catch
-            {
-                lock (_cacheLock)
-                {
-                    _cache.Remove(clientKey);
-                }
-
-                // The client that just failed is evicted so a fresh one is created next time - but leaving it
-                // open here would leak its underlying AMQP connection, since nothing else ever closes it. Best
-                // effort: a failure to close must not shadow the original send failure being rethrown below.
-                try
-                {
-                    await client.CloseAsync();
-                }
-                catch
-                {
-                    // ignored - the send failure below is the one that matters
-                }
-
-                throw;
+                await _clients.SendAsync(configuration, eventData);
             }
         }
 
-        // Subdivides one flush's worth of records - at most AzureEventHubConstants.DefaultFlushSize, though it
-        // may be fewer if Buffer<T>.AutoAdjustMaxSize has shrunk the flush trigger under low throughput - into
-        // groups of at most batchSize, further split if a group's combined byte size would exceed the Event
-        // Hub's max message size. batchSize is clamped <= DefaultFlushSize by JobData, so it can only ever make
-        // combined messages smaller than a full flush would allow, never larger; fewer items than batchSize
-        // just yields one smaller group, which is a no-op for correctness.
-        internal static IEnumerable<EventData[]> Chunk(EventData[] items, int batchSize)
+        // Splits records into groups of at most batchSize whose combined message stays within maxMessageBytes,
+        // see CombinedMessage.Chunk. In the in-memory buffer path a flush holds at most
+        // AzureEventHubConstants.DefaultFlushSize records, so groups there are never bigger than that.
+        internal static IEnumerable<EventData[]> Chunk(EventData[] items, int batchSize, int maxMessageBytes)
         {
-            var chunk = new List<EventData>(Math.Min(batchSize, items.Length));
-            var chunkBytes = 0;
-
-            foreach (var item in items)
-            {
-                var itemBytes = item.Body.Length;
-
-                if (chunk.Count > 0 && (chunk.Count >= batchSize || chunkBytes + itemBytes > AzureEventHubConstants.MaxCombinedMessageBytes))
-                {
-                    yield return chunk.ToArray();
-                    chunk = new List<EventData>(Math.Min(batchSize, items.Length));
-                    chunkBytes = 0;
-                }
-
-                chunk.Add(item);
-                chunkBytes += itemBytes;
-            }
-
-            if (chunk.Count > 0)
-            {
-                yield return chunk.ToArray();
-            }
+            return CombinedMessage.Chunk(items, batchSize, maxMessageBytes, item => item.Body.Length).Select(chunk => chunk.ToArray());
         }
 
         // Combines the raw JSON bodies of multiple already-serialized EventData items into a single
         // message body, wrapped as { "count": N, "messages": [ ... ] }, without re-parsing each body.
         internal static EventData CombineEventData(EventData[] items)
         {
-            var sb = new StringBuilder();
-            sb.Append("{\"count\":").Append(items.Length).Append(",\"messages\":[");
+            return new EventData(CombinedMessage.Combine(items.Select(item => item.Body).ToList()));
+        }
 
-            for (var i = 0; i < items.Length; i++)
+        // The export target's authentication details, overlaid with the stream's own connector properties
+        // (CombineMessages, BatchSize, ...).
+        internal static AzureEventHubConnectorJobData BuildConfiguration(IConnectorConnectionV2 authenticationDetails, IEnumerable<KeyValuePair<string, object>> connectorProperties)
+        {
+            var configuration = authenticationDetails.Authentication.ToDictionary(x => x.Key, x => x.Value);
+
+            if (connectorProperties != null)
             {
-                if (i > 0)
+                foreach (var property in connectorProperties)
                 {
-                    sb.Append(',');
+                    configuration[property.Key] = property.Value;
                 }
-
-                sb.Append(Encoding.UTF8.GetString(items[i].Body.Span));
             }
 
-            sb.Append("]}");
-
-            return new EventData(Encoding.UTF8.GetBytes(sb.ToString()));
+            return new AzureEventHubConnectorJobData(configuration);
         }
 
         public override async Task CreateContainer(ExecutionContext executionContext, Guid connectorProviderDefinitionId, IReadOnlyCreateContainerModelV2 model)
@@ -202,7 +163,30 @@ namespace CluedIn.Connector.AzureEventHub.Connector
 
         public override async Task ArchiveContainer(ExecutionContext executionContext, IReadOnlyStreamModel streamModel)
         {
-            await Task.FromResult(0);
+            // Event Hub has no container to archive; this only concerns streams that combine messages. Records left
+            // over from before a stream stopped combining are sent by the background drain all the same.
+            if (!CombinesMessages(streamModel))
+            {
+                return;
+            }
+
+            var outbox = GetOutbox(executionContext);
+            if (outbox == null)
+            {
+                return;
+            }
+
+            // Records already accepted from the stream queue are sent - each to the export target it was queued
+            // for - before their tables go. ArchiveAsync doesn't throw: archiving must never stop the stream from
+            // being set up, and whatever can't be sent now stays for the background drain.
+            await outbox.ArchiveAsync(executionContext.Organization.Id, streamModel.Id);
+        }
+
+        private static bool CombinesMessages(IReadOnlyStreamModel streamModel)
+        {
+            var properties = streamModel.ConnectorProperties?.ToDictionary(property => property.Key, property => property.Value);
+
+            return properties != null && new AzureEventHubConnectorJobData(properties).CombineMessages;
         }
 
         public override async Task RenameContainer(ExecutionContext executionContext, IReadOnlyStreamModel streamModel, string oldContainerName)
@@ -212,7 +196,22 @@ namespace CluedIn.Connector.AzureEventHub.Connector
 
         public override async Task RemoveContainer(ExecutionContext executionContext, IReadOnlyStreamModel streamModel)
         {
-            await Task.FromResult(0);
+            var outbox = GetOutbox(executionContext);
+            if (outbox == null)
+            {
+                return;
+            }
+
+            try
+            {
+                await outbox.DropAsync(executionContext.Organization.Id, streamModel.Id);
+            }
+            catch (Exception ex)
+            {
+                // RemoveStreamEvent drops them too, and a table left behind is dropped by the drain once it finds
+                // the stream gone.
+                _logger.LogWarning(ex, "[AzureEventHub] Failed to drop the outbox tables of stream {StreamId}.", streamModel.Id);
+            }
         }
 
         public override Task<string> GetValidMappingDestinationPropertyName(ExecutionContext executionContext, Guid providerDefinitionId, string name)
@@ -280,14 +279,31 @@ namespace CluedIn.Connector.AzureEventHub.Connector
             var eventData = CreateEventData(streamModel, connectorEntityData);
 
             var config = await GetAuthenticationDetails(executionContext, providerDefinitionId);
-            var configuration = config.Authentication.ToDictionary(x => x.Key, x => x.Value);
-            if (streamModel.ConnectorProperties != null)
-                configuration.AddRange(streamModel.ConnectorProperties);
-            var partition = new StreamBufferPartition(streamModel.Id, new AzureEventHubConnectorJobData(configuration));
+            var configuration = BuildConfiguration(config, streamModel.ConnectorProperties);
 
             try
             {
-                await _buffer.Add(partition, eventData);
+                var outbox = configuration.CombineMessages ? GetOutbox(executionContext) : null;
+                if (outbox != null)
+                {
+                    var key = new OutboxStreamKey(executionContext.Organization.Id, streamModel.Id, providerDefinitionId);
+
+                    // While what is already queued can't be sent, don't accept more: ReQueue, as a failed send did
+                    // before records went through the outbox, so the stream reports it and the backlog stays bounded.
+                    if (outbox.IsBackedUp(key, configuration))
+                    {
+                        throw new InvalidOperationException(
+                            $"Records of stream {streamModel.Id} for export target {providerDefinitionId} have been waiting to be sent for over {configuration.FlushIntervalSeconds}s + {EventHubOutboxDrainer.BackedUpAfter}. Check that the Azure Event Hub can be reached; new records are requeued until the backlog is sent.");
+                    }
+
+                    // Combined: append to the stream's outbox and return straight away. EventHubOutboxDrainer packs
+                    // and sends it, so this handler doesn't wait for a flush.
+                    await outbox.EnqueueAsync(key, configuration, eventData.Body.ToArray());
+                }
+                else
+                {
+                    await _buffer.Add(new StreamBufferPartition(streamModel.Id, configuration), eventData);
+                }
             }
             catch (Exception ex)
             {
