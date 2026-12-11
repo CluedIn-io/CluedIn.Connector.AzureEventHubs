@@ -13,16 +13,39 @@ namespace CluedIn.Connector.AzureEventHub
             public const string Name = "name";
             public const string CombineMessages = "combineMessages";
             public const string BatchSize = "batchSize";
+            public const string MaxMessageSizeKb = "maxMessageSizeKb";
+            public const string FlushIntervalSeconds = "flushIntervalSeconds";
         }
 
-        // Some Event Hub tiers cap message size at 1 MB; this leaves headroom for the JSON wrapper/encoding overhead.
-        public const int MaxCombinedMessageBytes = 800_000;
         public const int DefaultBatchSize = 20;
         public const int MinBatchSize = 1;
-        // Fixed buffer flush size/cadence - tied to the platform's default RabbitMQ prefetch count, see the
-        // comment in AzureEventHubConnector's constructor. BatchSize is clamped to this as an upper bound.
+        // Combined messages are packed from the StreamCache outbox (see EventHubOutboxDrainer), not from the
+        // in-memory buffer, so BatchSize is no longer tied to the RabbitMQ prefetch count.
+        public const int MaxBatchSize = 1000;
+
+        // Max size of one combined message body, in KB (1 KB = 1000 bytes). The Standard/Premium tiers cap a
+        // message at 1 MB (1,048,576 bytes); 1000 KB leaves room for AMQP framing on top of the body.
+        public const int DefaultMaxMessageSizeKb = 800;
+        public const int MinMaxMessageSizeKb = 1;
+        public const int MaxMaxMessageSizeKb = 1000;
+        public const int DefaultMaxMessageBytes = DefaultMaxMessageSizeKb * 1000;
+
+        // How long a stream's oldest waiting record may sit in the outbox before a partial batch is sent anyway.
+        public const int DefaultFlushIntervalSeconds = 30;
+        public const int MinFlushIntervalSeconds = 1;
+        public const int MaxFlushIntervalSeconds = 3600;
+
+        // How often each pod checks the outbox tables for work.
+        public const int OutboxPollIntervalMilliseconds = 1000;
+
+        // In-memory buffer, used for streams that don't combine messages (and for combined streams when no
+        // StreamCache connection string is configured). Its flush size is tied to the platform's default
+        // RabbitMQ prefetch count, see the comment in AzureEventHubConnector's constructor.
         public const int DefaultFlushSize = 50;
         public const int FlushTimeoutMilliseconds = 10000;
+
+        // Same connection string key the Data Lake connectors use for their stream cache tables.
+        public const string StreamCacheConnectionStringKey = "StreamCache";
 
         public const string ConnectorName = "AzureEventConnector";
         public const string ConnectorComponentName = "AzureEventConnector";
@@ -81,16 +104,11 @@ namespace CluedIn.Connector.AzureEventHub
             }
         };
 
-        /// <summary>
-        /// Builds a validation regex that matches INVALID batch size values (i.e. anything outside
-        /// [<paramref name="min"/>, <paramref name="max"/>]), so the UI error message is triggered
-        /// for out-of-range input.
-        /// </summary>
-        internal static string BuildBatchSizeValidationRegex(int min, int max)
-        {
-            var validAlternation = string.Join("|", System.Linq.Enumerable.Range(min, max - min + 1));
-            return $"^(?!({validAlternation})$).*$";
-        }
+        // The UI shows the validation message when the regex MATCHES, so each of these matches anything that is
+        // NOT a whole number in the setting's range (covered by AzureEventHubConstantsTests).
+        internal const string BatchSizeValidationRegex = "^(?!([1-9][0-9]{0,2}|1000)$).*$";
+        internal const string MaxMessageSizeKbValidationRegex = "^(?!([1-9][0-9]{0,2}|1000)$).*$";
+        internal const string FlushIntervalSecondsValidationRegex = "^(?!([1-9][0-9]{0,2}|[1-2][0-9]{3}|3[0-5][0-9]{2}|3600)$).*$";
 
         public static IEnumerable<Control> Properties = new List<Control>
         {
@@ -98,7 +116,7 @@ namespace CluedIn.Connector.AzureEventHub
             {
                 Name = KeyName.CombineMessages,
                 DisplayName = "Combine multiple records into a single Event Hub message",
-                Help = "When enabled, records are combined into a single message wrapped as {\"count\": N, \"messages\": [...]} instead of being sent individually - make sure your downstream consumer can parse this format.",
+                Help = "When enabled, records are combined into a single message wrapped as {\"count\": N, \"messages\": [...]} instead of being sent individually - make sure your downstream consumer can parse this format. Records wait in the StreamCache database until a message is full or the flush interval has passed.",
                 Type = "checkbox",
                 IsRequired = false,
             },
@@ -106,14 +124,44 @@ namespace CluedIn.Connector.AzureEventHub
             {
                 Name = KeyName.BatchSize,
                 DisplayName = "Batch size",
-                Help = $"Records per combined message, 1-{DefaultFlushSize} (default {DefaultBatchSize}). Only applies when combining messages is enabled.",
+                Help = $"Maximum records per combined message, {MinBatchSize}-{MaxBatchSize} (default {DefaultBatchSize}). Only applies when combining messages is enabled.",
                 Type = "input",
                 IsRequired = false,
                 ValidationRules = new List<Dictionary<string, string>>()
                 {
                     new() {
-                        { "regex", BuildBatchSizeValidationRegex(MinBatchSize, DefaultFlushSize) },
-                        { "message", $"Must be a whole number from {MinBatchSize} to {DefaultFlushSize}" }
+                        { "regex", BatchSizeValidationRegex },
+                        { "message", $"Must be a whole number from {MinBatchSize} to {MaxBatchSize}" }
+                    }
+                },
+            },
+            new Control
+            {
+                Name = KeyName.MaxMessageSizeKb,
+                DisplayName = "Max message size (KB)",
+                Help = $"Maximum size of a combined message in KB, {MinMaxMessageSizeKb}-{MaxMaxMessageSizeKb} (default {DefaultMaxMessageSizeKb}). A message is sent early when the next record would take it over this size. Must be below your Event Hub tier's limit (1 MB on Standard, 256 KB on Basic). Only applies when combining messages is enabled.",
+                Type = "input",
+                IsRequired = false,
+                ValidationRules = new List<Dictionary<string, string>>()
+                {
+                    new() {
+                        { "regex", MaxMessageSizeKbValidationRegex },
+                        { "message", $"Must be a whole number from {MinMaxMessageSizeKb} to {MaxMaxMessageSizeKb}" }
+                    }
+                },
+            },
+            new Control
+            {
+                Name = KeyName.FlushIntervalSeconds,
+                DisplayName = "Flush interval (seconds)",
+                Help = $"Longest time a record waits for its message to fill up, {MinFlushIntervalSeconds}-{MaxFlushIntervalSeconds} seconds (default {DefaultFlushIntervalSeconds}). When it passes, the waiting records are sent even if there are fewer than the batch size. Only applies when combining messages is enabled.",
+                Type = "input",
+                IsRequired = false,
+                ValidationRules = new List<Dictionary<string, string>>()
+                {
+                    new() {
+                        { "regex", FlushIntervalSecondsValidationRegex },
+                        { "message", $"Must be a whole number from {MinFlushIntervalSeconds} to {MaxFlushIntervalSeconds}" }
                     }
                 },
             },
