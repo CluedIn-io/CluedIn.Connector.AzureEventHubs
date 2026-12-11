@@ -69,7 +69,7 @@ namespace CluedIn.Connector.AzureEventHub.Integration.Tests
         private async Task<List<JObject>> ReadMessagesAsync(DateTimeOffset since, int expectedRecords, TimeSpan timeout)
         {
             var messages = new List<JObject>();
-            await using var consumer = new EventHubConsumerClient(EventHubConsumerClient.DefaultConsumerGroupName, EventHubConnectionString);
+            await using var consumer = OutboxTestEnvironment.CreateConsumer();
             using var cancellation = new CancellationTokenSource(timeout);
 
             try

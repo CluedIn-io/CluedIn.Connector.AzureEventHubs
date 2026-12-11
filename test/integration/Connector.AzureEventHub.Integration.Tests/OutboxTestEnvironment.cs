@@ -3,6 +3,8 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using Azure.Messaging.EventHubs;
+using Azure.Messaging.EventHubs.Consumer;
 using Microsoft.Data.SqlClient;
 using Xunit;
 
@@ -23,6 +25,20 @@ namespace CluedIn.Connector.AzureEventHub.Integration.Tests
         private static readonly Lazy<string> Sql = new(GetOrStartSqlServer, LazyThreadSafetyMode.ExecutionAndPublication);
 
         public static string EventHubConnectionString => Environment.GetEnvironmentVariable(EventHubConnectionStringVariable);
+
+        // Reads the test Event Hub. In CI the test hub's own connection string can only send, so - like
+        // AzureEventHubConnectorTests - read with the namespace's root key when it is set.
+        public static EventHubConsumerClient CreateConsumer()
+        {
+            var rootConnectionString = Environment.GetEnvironmentVariable("EVENTHUB_ROOTMANAGESHAREDACCESSKEY_CONNECTIONSTRING");
+            if (string.IsNullOrWhiteSpace(rootConnectionString))
+            {
+                return new EventHubConsumerClient(EventHubConsumerClient.DefaultConsumerGroupName, EventHubConnectionString);
+            }
+
+            var hubName = EventHubsConnectionStringProperties.Parse(EventHubConnectionString).EventHubName;
+            return new EventHubConsumerClient(EventHubConsumerClient.DefaultConsumerGroupName, rootConnectionString, hubName);
+        }
 
         public static string SqlConnectionString => Sql.Value;
 
