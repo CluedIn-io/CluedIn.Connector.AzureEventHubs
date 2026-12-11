@@ -23,6 +23,13 @@ namespace CluedIn.Connector.AzureEventHub.Unit.Tests.Outbox
 
         public int ReadCount { get; private set; }
 
+        // The most rows a single ReadAsync returned.
+        public int MaxRowsRead { get; private set; }
+
+        // Called by DropIfEmptyAsync before it checks the table; enqueue from it to simulate a record arriving
+        // right as an archive finishes.
+        public Action BeforeDropIfEmpty { get; set; } = () => { };
+
         public bool TableExists(OutboxStreamKey key)
         {
             lock (_tables)
@@ -54,11 +61,21 @@ namespace CluedIn.Connector.AzureEventHub.Unit.Tests.Outbox
             return Task.CompletedTask;
         }
 
-        public Task<IReadOnlyList<OutboxStreamKey>> ListStreamsAsync()
+        public Task<IReadOnlyList<OutboxStreamKey>> ListAsync()
         {
             lock (_tables)
             {
                 return Task.FromResult<IReadOnlyList<OutboxStreamKey>>(_tables.Keys.ToList());
+            }
+        }
+
+        public Task<IReadOnlyList<OutboxStreamKey>> ListAsync(Guid organizationId, Guid streamId)
+        {
+            lock (_tables)
+            {
+                return Task.FromResult<IReadOnlyList<OutboxStreamKey>>(_tables.Keys
+                    .Where(key => key.OrganizationId == organizationId && key.StreamId == streamId)
+                    .ToList());
             }
         }
 
@@ -76,7 +93,7 @@ namespace CluedIn.Connector.AzureEventHub.Unit.Tests.Outbox
             }
         }
 
-        public Task<IReadOnlyList<OutboxRow>> ReadAsync(OutboxStreamKey key, int maxCount)
+        public Task<IReadOnlyList<OutboxRow>> ReadAsync(OutboxStreamKey key, int maxCount, int maxMessageBytes)
         {
             lock (_tables)
             {
@@ -87,11 +104,22 @@ namespace CluedIn.Connector.AzureEventHub.Unit.Tests.Outbox
                     return Task.FromResult<IReadOnlyList<OutboxRow>>(Array.Empty<OutboxRow>());
                 }
 
-                return Task.FromResult<IReadOnlyList<OutboxRow>>(rows
-                    .OrderBy(r => r.Id)
-                    .Take(maxCount)
-                    .Select(r => new OutboxRow(r.Id, r.Body, Age(r.EnqueuedAt)))
-                    .ToList());
+                // Same rule as the SQL: rows that start within the message, plus always the first one.
+                var result = new List<OutboxRow>();
+                long startsAt = 0;
+                foreach (var row in rows.OrderBy(r => r.Id).Take(maxCount))
+                {
+                    if (startsAt > 0 && CombinedMessage.WrapperOverheadBytes + startsAt >= maxMessageBytes)
+                    {
+                        break;
+                    }
+
+                    result.Add(new OutboxRow(row.Id, row.Body, Age(row.EnqueuedAt)));
+                    startsAt += row.Body.Length + 1;
+                }
+
+                MaxRowsRead = Math.Max(MaxRowsRead, result.Count);
+                return Task.FromResult<IReadOnlyList<OutboxRow>>(result);
             }
         }
 
@@ -108,14 +136,22 @@ namespace CluedIn.Connector.AzureEventHub.Unit.Tests.Outbox
             return Task.CompletedTask;
         }
 
-        public Task DropAsync(OutboxStreamKey key)
+        public Task<bool> DropAsync(OutboxStreamKey key)
         {
             lock (_tables)
             {
-                _tables.Remove(key);
+                return Task.FromResult(_tables.Remove(key));
             }
+        }
 
-            return Task.CompletedTask;
+        public Task<bool> DropIfEmptyAsync(OutboxStreamKey key)
+        {
+            BeforeDropIfEmpty();
+
+            lock (_tables)
+            {
+                return Task.FromResult(_tables.TryGetValue(key, out var rows) && rows.Count == 0 && _tables.Remove(key));
+            }
         }
 
         public async Task<IAsyncDisposable> TryAcquireDrainLockAsync(OutboxStreamKey key, int timeoutMilliseconds)

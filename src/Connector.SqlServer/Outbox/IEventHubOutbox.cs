@@ -1,3 +1,4 @@
+using System;
 using System.Threading.Tasks;
 
 namespace CluedIn.Connector.AzureEventHub.Outbox
@@ -6,12 +7,16 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
     // AzureEventHubConnectorComponent only when a StreamCache connection string is configured.
     internal interface IEventHubOutbox
     {
-        // Adds a serialized record to the stream's outbox. The background drain sends it later.
+        // Adds a serialized record to the outbox of the stream and export target in the key. The background drain
+        // sends it later.
         Task EnqueueAsync(OutboxStreamKey key, AzureEventHubConnectorJobData configuration, byte[] body);
 
-        // Sends whatever is waiting (ignoring the batch size and flush interval), then drops the table.
-        Task DrainAndDropAsync(OutboxStreamKey key, AzureEventHubConnectorJobData configuration);
+        // Sends whatever the stream has waiting, for every export target it has queued records for, ignoring the
+        // batch size and flush interval, and drops each table that ends up empty. A table whose records can't be
+        // sent right now is kept for the background drain to retry. Doesn't throw.
+        Task ArchiveAsync(Guid organizationId, Guid streamId);
 
-        Task DropAsync(OutboxStreamKey key);
+        // Drops every outbox table of the stream without sending what is in them (the stream was deleted).
+        Task DropAsync(Guid organizationId, Guid streamId);
     }
 }

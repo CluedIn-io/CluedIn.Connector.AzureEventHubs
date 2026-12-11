@@ -4,6 +4,7 @@ using System.Threading.Tasks;
 using CluedIn.Connector.AzureEventHub.Connector;
 using CluedIn.Connector.AzureEventHub.Outbox;
 using CluedIn.Connector.AzureEventHub.Services;
+using CluedIn.Connector.AzureEventHub.Unit.Tests.Outbox;
 using CluedIn.Core;
 using CluedIn.Core.Connectors;
 using CluedIn.Core.Data;
@@ -35,7 +36,10 @@ namespace CluedIn.Connector.AzureEventHub.Unit.Tests.Connector
                     { AzureEventHubConstants.KeyName.Name, "esb-event" },
                 }));
             _connector.Object.Outbox = _outbox.Object;
+            _connector.Object.Sender = _sender;
         }
+
+        private readonly RecordingSender _sender = new();
 
         private IReadOnlyStreamModel Stream(bool combine) => Mock.Of<IReadOnlyStreamModel>(s =>
             s.Id == _streamId
@@ -66,7 +70,7 @@ namespace CluedIn.Connector.AzureEventHub.Unit.Tests.Connector
 
             Assert.Equal(SaveResultState.Success, result.State);
             _outbox.Verify(o => o.EnqueueAsync(
-                new OutboxStreamKey(_context.Context.Organization.Id, _streamId),
+                new OutboxStreamKey(_context.Context.Organization.Id, _streamId, _providerDefinitionId),
                 It.Is<AzureEventHubConnectorJobData>(c => c.CombineMessages && c.BatchSize == 500 && c.FlushIntervalSeconds == 15 && c.Name == "esb-event"),
                 It.Is<byte[]>(body => body.Length > 0)), Times.Once);
         }
@@ -86,7 +90,8 @@ namespace CluedIn.Connector.AzureEventHub.Unit.Tests.Connector
         public async Task UncombinedStream_DoesNotUseTheOutbox()
         {
             // Uncombined records go to the in-memory buffer, whose StoreData only returns once the buffer has flushed
-            // to the (fake) Event Hub - not awaited here, all that matters is that the outbox isn't touched.
+            // (to RecordingSender, not a real Event Hub) - not awaited here, all that matters is that the outbox
+            // isn't touched.
             var storeData = _connector.Object.StoreData(_context.Context, Stream(combine: false), Entity());
             await Task.WhenAny(storeData, Task.Delay(500));
 
@@ -94,13 +99,22 @@ namespace CluedIn.Connector.AzureEventHub.Unit.Tests.Connector
         }
 
         [Fact]
-        public async Task ArchivingTheContainer_DrainsThenDropsTheOutbox()
+        public async Task ArchivingTheContainerOfACombinedStream_ArchivesItsOutbox()
         {
             await _connector.Object.ArchiveContainer(_context.Context, Stream(combine: true));
 
-            _outbox.Verify(o => o.DrainAndDropAsync(
-                new OutboxStreamKey(_context.Context.Organization.Id, _streamId),
-                It.Is<AzureEventHubConnectorJobData>(c => c.BatchSize == 500)), Times.Once);
+            _outbox.Verify(o => o.ArchiveAsync(_context.Context.Organization.Id, _streamId), Times.Once);
+        }
+
+        [Fact]
+        public async Task ArchivingTheContainerOfAnUncombinedStream_DoesNothing()
+        {
+            _connector.Setup(c => c.GetAuthenticationDetails(It.IsAny<ExecutionContext>(), It.IsAny<Guid>()))
+                .ThrowsAsync(new InvalidOperationException("must not be called"));
+
+            await _connector.Object.ArchiveContainer(_context.Context, Stream(combine: false));
+
+            _outbox.VerifyNoOtherCalls();
         }
 
         [Fact]
@@ -108,29 +122,48 @@ namespace CluedIn.Connector.AzureEventHub.Unit.Tests.Connector
         {
             await _connector.Object.RemoveContainer(_context.Context, Stream(combine: true));
 
-            _outbox.Verify(o => o.DropAsync(new OutboxStreamKey(_context.Context.Organization.Id, _streamId)), Times.Once);
+            _outbox.Verify(o => o.DropAsync(_context.Context.Organization.Id, _streamId), Times.Once);
         }
 
         [Fact]
-        public void RemoveStreamEventData_IsParsedIntoTheStreamsKey()
+        public async Task RemovingTheContainer_DoesNotThrowWhenTheDropFails()
+        {
+            _outbox.Setup(o => o.DropAsync(It.IsAny<Guid>(), It.IsAny<Guid>())).ThrowsAsync(new TimeoutException("SQL timeout"));
+
+            await _connector.Object.RemoveContainer(_context.Context, Stream(combine: true));
+        }
+
+        [Fact]
+        public void RemoveStreamEventData_IsParsedIntoTheStreamsIds()
         {
             var organizationId = Guid.NewGuid();
             var streamId = Guid.NewGuid();
 
-            Assert.True(AzureEventHubConnectorComponent.TryGetStreamKey($"{{\"AccountId\":\"{organizationId}\",\"StreamId\":\"{streamId}\"}}", out var key));
-            Assert.Equal(new OutboxStreamKey(organizationId, streamId), key);
-            Assert.False(AzureEventHubConnectorComponent.TryGetStreamKey("not json", out _));
-            Assert.False(AzureEventHubConnectorComponent.TryGetStreamKey("{\"AccountId\":\"x\"}", out _));
+            Assert.True(AzureEventHubConnectorComponent.TryGetStreamKey($"{{\"AccountId\":\"{organizationId}\",\"StreamId\":\"{streamId}\"}}", out var parsedOrganizationId, out var parsedStreamId));
+            Assert.Equal(organizationId, parsedOrganizationId);
+            Assert.Equal(streamId, parsedStreamId);
+        }
+
+        [Theory]
+        [InlineData(null)]
+        [InlineData("not json")]
+        [InlineData("{\"AccountId\":\"x\"}")]
+        [InlineData("{ not valid json")]
+        [InlineData("{\"AccountId\":{\"nested\":1},\"StreamId\":[1]}")]
+        public void UnexpectedRemoveStreamEventData_IsIgnored(string eventData)
+        {
+            Assert.False(AzureEventHubConnectorComponent.TryGetStreamKey(eventData, out _, out _));
         }
 
         [Fact]
         public void OutboxTableNames_RoundTrip()
         {
-            var key = new OutboxStreamKey(Guid.NewGuid(), Guid.NewGuid());
+            var key = new OutboxStreamKey(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
 
             Assert.True(OutboxStreamKey.TryParseTableName(key.TableName, out var parsed));
             Assert.Equal(key, parsed);
             Assert.True(key.TableName.Length <= 128);
+            Assert.False(OutboxStreamKey.TryParseTableName($"EventHubOutbox_{key.OrganizationId:N}_{key.StreamId:N}", out _));
             Assert.False(OutboxStreamKey.TryParseTableName("Stream_" + key.StreamId, out _));
             Assert.False(OutboxStreamKey.TryParseTableName("EventHubOutbox_nope", out _));
         }

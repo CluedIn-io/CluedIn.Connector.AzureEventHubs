@@ -2,21 +2,24 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Azure.Messaging.EventHubs;
 using Microsoft.Extensions.Logging;
+using Newtonsoft.Json.Linq;
 
 namespace CluedIn.Connector.AzureEventHub.Outbox
 {
-    // Sends combined Event Hub messages from the per-stream outbox tables.
+    // Sends combined Event Hub messages from the outbox tables (one per stream and export target).
     //
     // StoreData only appends a record to its stream's outbox and returns, so the RabbitMQ handler no longer waits
     // for a flush and the batch size is no longer capped by the stream queue's prefetch count. Every pod polls the
-    // outbox tables; a stream is drained when it has a full batch waiting or its oldest record is older than the
-    // stream's flush interval. Only one pod drains a stream at a time (SQL app lock). Rows go out in insert order,
-    // packed up to BatchSize records and MaxMessageSizeKb, each chunk as its own Event Hub message, and are
-    // deleted once sent.
+    // outbox tables; a table is drained when it has a full message waiting (by count or by size) or its oldest
+    // record is older than the stream's flush interval. Only one pod drains a table at a time (SQL app lock). Rows
+    // go out in insert order, packed up to BatchSize records and MaxMessageSizeKb, each chunk as its own Event Hub
+    // message, and are deleted once sent. A table that has stayed empty for a while is dropped, so idle and
+    // no-longer-combined streams aren't polled forever; the next record re-creates it.
     //
     // Delivery is at least once: if a pod dies after a send but before deleting the rows it sent, the next drain
     // sends them again.
@@ -27,7 +30,8 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
         // to another pod after its settings or credentials change, this pod must not keep using the old ones.
         private static readonly TimeSpan ConfigurationLifetime = TimeSpan.FromMinutes(1);
         private static readonly TimeSpan MaxRetryDelay = TimeSpan.FromMinutes(1);
-        private const int DrainAndDropLockTimeoutMilliseconds = 30_000;
+        private static readonly TimeSpan EmptyTableLifetime = TimeSpan.FromMinutes(10);
+        private const int ArchiveLockTimeoutMilliseconds = 30_000;
 
         private readonly ILogger _logger;
         private readonly IEventHubOutboxStore _store;
@@ -38,6 +42,7 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
         private readonly ConcurrentDictionary<OutboxStreamKey, CachedConfiguration> _configurations = new();
         private readonly ConcurrentDictionary<OutboxStreamKey, Retry> _retries = new();
         private readonly ConcurrentDictionary<OutboxStreamKey, byte> _activeDrains = new();
+        private readonly ConcurrentDictionary<OutboxStreamKey, DateTimeOffset> _emptySince = new();
 
         public EventHubOutboxDrainer(
             ILogger logger,
@@ -60,36 +65,90 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
             await _store.EnqueueAsync(key, body);
         }
 
-        public async Task DrainAndDropAsync(OutboxStreamKey key, AzureEventHubConnectorJobData configuration)
+        public async Task ArchiveAsync(Guid organizationId, Guid streamId)
         {
+            IReadOnlyList<OutboxStreamKey> keys;
             try
             {
-                await using var drainLock = await _store.TryAcquireDrainLockAsync(key, DrainAndDropLockTimeoutMilliseconds);
-                if (drainLock != null)
-                {
-                    await DrainLockedAsync(key, configuration, ignoreThresholds: true);
-                }
-                else
-                {
-                    _logger.LogWarning("[AzureEventHub] Timed out waiting for the outbox of stream {StreamId} to finish draining. Dropping it without sending what is left.", key.StreamId);
-                }
+                keys = await _store.ListAsync(organizationId, streamId);
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "[AzureEventHub] Could not send the waiting records of stream {StreamId} before dropping its outbox.", key.StreamId);
+                _logger.LogWarning(ex, "[AzureEventHub] Could not look up the outbox tables of stream {StreamId}. Anything waiting in them is sent by the background drain.", streamId);
+                return;
             }
 
-            await DropAsync(key);
+            foreach (var key in keys)
+            {
+                try
+                {
+                    await using var drainLock = await _store.TryAcquireDrainLockAsync(key, ArchiveLockTimeoutMilliseconds);
+                    if (drainLock == null)
+                    {
+                        _logger.LogWarning("[AzureEventHub] Timed out waiting for another pod to finish draining {TableName} of stream {StreamId}. Keeping it; the background drain sends what is left.", key.TableName, key.StreamId);
+                        continue;
+                    }
+
+                    // Looked up afresh: the stream's settings have usually just changed. The key's export target is
+                    // the one these records were queued for, even if the stream now exports somewhere else.
+                    var configuration = await _configurationProvider.GetConfigurationAsync(key);
+                    if (configuration == null)
+                    {
+                        await DropUnsendableAsync(key);
+                        continue;
+                    }
+
+                    _configurations[key] = new CachedConfiguration(configuration, _utcNow());
+
+                    await DrainLockedAsync(key, configuration, ignoreThresholds: true);
+
+                    if (await _store.DropIfEmptyAsync(key))
+                    {
+                        Forget(key);
+                        _logger.LogInformation("[AzureEventHub] Sent what was waiting in {TableName} of stream {StreamId} and dropped it.", key.TableName, key.StreamId);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "[AzureEventHub] Could not send what is waiting in {TableName} of stream {StreamId}. Keeping it; the background drain retries.", key.TableName, key.StreamId);
+                }
+            }
         }
 
-        public async Task DropAsync(OutboxStreamKey key)
+        public async Task DropAsync(Guid organizationId, Guid streamId)
+        {
+            foreach (var key in await _store.ListAsync(organizationId, streamId))
+            {
+                Forget(key);
+
+                if (await _store.DropAsync(key))
+                {
+                    _logger.LogInformation("[AzureEventHub] Dropped outbox table {TableName} of stream {StreamId}.", key.TableName, key.StreamId);
+                }
+            }
+        }
+
+        private void Forget(OutboxStreamKey key)
         {
             _configurations.TryRemove(key, out _);
             _retries.TryRemove(key, out _);
+            _emptySince.TryRemove(key, out _);
+        }
 
-            await _store.DropAsync(key);
+        // The stream, or the export target the records were queued for, is gone: nothing can be sent anywhere.
+        private async Task DropUnsendableAsync(OutboxStreamKey key)
+        {
+            var peek = await _store.PeekAsync(key, AzureEventHubConstants.MaxBatchSize);
+            Forget(key);
 
-            _logger.LogInformation("[AzureEventHub] Dropped outbox table {TableName} of stream {StreamId}.", key.TableName, key.StreamId);
+            if (await _store.DropAsync(key) && peek.Count > 0)
+            {
+                _logger.LogWarning(
+                    "[AzureEventHub] Stream {StreamId} or its export target {ProviderDefinitionId} no longer exists, or is no longer an Azure Event Hub. Dropped its outbox table with {Count} unsent record(s).",
+                    key.StreamId,
+                    key.ProviderDefinitionId,
+                    peek.Count >= AzureEventHubConstants.MaxBatchSize ? $"{peek.Count}+" : peek.Count.ToString());
+            }
         }
 
         // Polls until cancelled.
@@ -124,7 +183,7 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
         {
             var started = new List<Task>();
 
-            foreach (var key in await _store.ListStreamsAsync())
+            foreach (var key in await _store.ListAsync())
             {
                 if (_retries.TryGetValue(key, out var retry) && retry.NotBefore > _utcNow())
                 {
@@ -159,18 +218,25 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
                 var configuration = await GetConfigurationAsync(key);
                 if (configuration == null)
                 {
-                    var peek = await _store.PeekAsync(key, AzureEventHubConstants.MaxBatchSize);
-                    _logger.LogWarning(
-                        "[AzureEventHub] Stream {StreamId} no longer exists or no longer exports to Azure Event Hub. Dropping its outbox table with {Count} unsent record(s).",
-                        key.StreamId,
-                        peek.Count >= AzureEventHubConstants.MaxBatchSize ? $"{peek.Count}+" : peek.Count.ToString());
-                    await DropAsync(key);
+                    await DropUnsendableAsync(key);
                     return;
                 }
 
                 // Cheap check (no bodies, no lock) first: most polls of a quiet stream end here.
-                if (!IsDue(await _store.PeekAsync(key, configuration.BatchSize), configuration))
+                var peek = await _store.PeekAsync(key, configuration.BatchSize);
+                if (peek.Count == 0)
                 {
+                    _retries.TryRemove(key, out _);
+                    await DropIfIdleAsync(key);
+                    return;
+                }
+
+                _emptySince.TryRemove(key, out _);
+
+                if (!IsDue(peek, configuration))
+                {
+                    // Whatever failed before has since been sent by another pod.
+                    _retries.TryRemove(key, out _);
                     return;
                 }
 
@@ -178,7 +244,8 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
                 {
                     if (drainLock == null)
                     {
-                        // Another pod is draining this stream.
+                        // Another pod is draining this table; a failure here before is its business now.
+                        _retries.TryRemove(key, out _);
                         return;
                     }
 
@@ -196,6 +263,32 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
 
                 _logger.LogWarning(ex, "[AzureEventHub] Failed to send waiting records for stream {StreamId} (attempt {Attempt}). The records stay in the outbox and are retried after {RetryAt}.",
                     key.StreamId, retry.Failures, retry.NotBefore);
+            }
+        }
+
+        // Drops a table once this pod has seen it empty for EmptyTableLifetime.
+        private async Task DropIfIdleAsync(OutboxStreamKey key)
+        {
+            var now = _utcNow();
+            if (now - _emptySince.GetOrAdd(key, now) < EmptyTableLifetime)
+            {
+                return;
+            }
+
+            await using var drainLock = await _store.TryAcquireDrainLockAsync(key, 0);
+            if (drainLock == null)
+            {
+                return;
+            }
+
+            if (await _store.DropIfEmptyAsync(key))
+            {
+                Forget(key);
+                _logger.LogDebug("[AzureEventHub] Dropped idle outbox table {TableName} of stream {StreamId}.", key.TableName, key.StreamId);
+            }
+            else
+            {
+                _emptySince.TryRemove(key, out _);
             }
         }
 
@@ -223,7 +316,7 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
 
             while (true)
             {
-                var rows = await _store.ReadAsync(key, configuration.BatchSize);
+                var rows = await _store.ReadAsync(key, configuration.BatchSize, configuration.MaxMessageBytes);
                 if (rows.Count == 0)
                 {
                     return;
@@ -252,7 +345,12 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
                     sentAny = true;
                 }
 
-                if (!sentAny || rows.Count < configuration.BatchSize)
+                // The read stops at BatchSize rows or at the first row that doesn't fit in a message. If it stopped
+                // at neither, it got everything that was waiting.
+                var readEverything = rows.Count < configuration.BatchSize
+                    && CombinedMessage.WrapperOverheadBytes + rows.Sum(row => row.Body.Length + 1L) < configuration.MaxMessageBytes;
+
+                if (!sentAny || readEverything)
                 {
                     // Nothing more is due, or everything that was waiting when we read has gone. Records added
                     // since are picked up by the next poll.
@@ -274,8 +372,8 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
                 {
                     // A single record too big for the Event Hub on its own can never be sent. Keeping it would block
                     // every record behind it in the stream forever.
-                    _logger.LogError(ex, "[AzureEventHub] A record of stream {StreamId} ({Bytes} bytes) is larger than the Event Hub accepts and was discarded.",
-                        key.StreamId, chunk[0].Body.Length);
+                    _logger.LogError(ex, "[AzureEventHub] A record of stream {StreamId} (entity {EntityId}, {Bytes} bytes) is larger than the Event Hub accepts and was discarded. Lower the size of what the stream exports for it and re-process the entity to send it again.",
+                        key.StreamId, GetEntityId(chunk[0].Body), chunk[0].Body.Length);
                     await _store.DeleteAsync(key, new[] { chunk[0].Id });
                     return;
                 }
@@ -291,6 +389,20 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
             }
 
             await _store.DeleteAsync(key, chunk.Select(row => row.Id).ToList());
+        }
+
+        // The entity id of a serialized record ({"Data": {"Id": ...}} in event mode), for the log.
+        private static string GetEntityId(byte[] body)
+        {
+            try
+            {
+                var json = JObject.Parse(Encoding.UTF8.GetString(body));
+                return (string)(json["Data"]?["Id"] ?? json["Id"]) ?? "unknown";
+            }
+            catch
+            {
+                return "unknown";
+            }
         }
 
         private async Task<AzureEventHubConnectorJobData> GetConfigurationAsync(OutboxStreamKey key)

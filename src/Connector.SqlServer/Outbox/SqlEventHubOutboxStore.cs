@@ -10,7 +10,7 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
 {
     // SQL Server implementation of the outbox, in the platform's StreamCache database.
     //
-    // Each stream gets a plain table (no system versioning, so no history table) with an identity key: rows go out
+    // Each stream gets, per export target, a plain table (no system versioning, so no history table) with an identity key: rows go out
     // in insert order and are deleted by id once sent. Only one pod drains a stream at a time, using a
     // session-owned sp_getapplock (the same approach as the Data Lake connector's DistributedLockHelper).
     internal sealed class SqlEventHubOutboxStore : IEventHubOutboxStore
@@ -80,12 +80,18 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
             await connection.ExecuteAsync(createSql, commandTimeout: CommandTimeoutSeconds);
         }
 
-        public async Task<IReadOnlyList<OutboxStreamKey>> ListStreamsAsync()
+        public Task<IReadOnlyList<OutboxStreamKey>> ListAsync() => ListAsync(OutboxStreamKey.AllTablesPattern);
+
+        public Task<IReadOnlyList<OutboxStreamKey>> ListAsync(Guid organizationId, Guid streamId) =>
+            ListAsync(OutboxStreamKey.StreamTablePattern(organizationId, streamId));
+
+        private async Task<IReadOnlyList<OutboxStreamKey>> ListAsync(string tableNamePattern)
         {
             await using var connection = await OpenAsync();
 
             var names = await connection.QueryAsync<string>(
-                $"SELECT [name] FROM sys.tables WHERE [name] LIKE '{OutboxStreamKey.TablePrefix.Replace("_", "[_]")}%';",
+                "SELECT [name] FROM sys.tables WHERE [name] LIKE @Pattern;",
+                new { Pattern = tableNamePattern },
                 commandTimeout: CommandTimeoutSeconds);
 
             return names
@@ -115,21 +121,38 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
             }
         }
 
-        public async Task<IReadOnlyList<OutboxRow>> ReadAsync(OutboxStreamKey key, int maxCount)
+        public async Task<IReadOnlyList<OutboxRow>> ReadAsync(OutboxStreamKey key, int maxCount, int maxMessageBytes)
         {
             await using var connection = await OpenAsync();
 
+            // Sizes are worked out first from DATALENGTH, which reads no bodies, the same way CombinedMessage.Chunk
+            // counts them (each record plus the comma before it, on top of the wrapper). Only rows that start
+            // within the message are read in full.
+            //
             // READCOMMITTEDLOCK: if the database uses READ_COMMITTED_SNAPSHOT, a plain read would skip a row whose
             // insert hasn't committed yet and return a later one, sending records out of order. With the hint the
             // read waits for that insert instead.
             var sql = $@"
-                SELECT TOP (@MaxCount) [Id], [Body], DATEDIFF_BIG(millisecond, [EnqueuedAt], SYSUTCDATETIME()) AS [AgeMilliseconds]
-                FROM [dbo].[{key.TableName}] WITH (READCOMMITTEDLOCK)
-                ORDER BY [Id];";
+                WITH [Waiting] AS (
+                    SELECT TOP (@MaxCount) [Id], CAST(DATALENGTH([Body]) AS BIGINT) + 1 AS [Bytes]
+                    FROM [dbo].[{key.TableName}] WITH (READCOMMITTEDLOCK)
+                    ORDER BY [Id]
+                ), [Offsets] AS (
+                    SELECT [Id], SUM([Bytes]) OVER (ORDER BY [Id] ROWS UNBOUNDED PRECEDING) - [Bytes] AS [StartsAt]
+                    FROM [Waiting]
+                )
+                SELECT [Row].[Id], [Row].[Body], DATEDIFF_BIG(millisecond, [Row].[EnqueuedAt], SYSUTCDATETIME()) AS [AgeMilliseconds]
+                FROM [Offsets]
+                INNER JOIN [dbo].[{key.TableName}] AS [Row] WITH (READCOMMITTEDLOCK) ON [Row].[Id] = [Offsets].[Id]
+                WHERE [Offsets].[StartsAt] = 0 OR @WrapperOverheadBytes + [Offsets].[StartsAt] < @MaxMessageBytes
+                ORDER BY [Row].[Id];";
 
             try
             {
-                var rows = await connection.QueryAsync<(long Id, byte[] Body, long AgeMilliseconds)>(sql, new { MaxCount = maxCount }, commandTimeout: CommandTimeoutSeconds);
+                var rows = await connection.QueryAsync<(long Id, byte[] Body, long AgeMilliseconds)>(
+                    sql,
+                    new { MaxCount = maxCount, MaxMessageBytes = maxMessageBytes, CombinedMessage.WrapperOverheadBytes },
+                    commandTimeout: CommandTimeoutSeconds);
                 return rows.Select(r => new OutboxRow(r.Id, r.Body, r.AgeMilliseconds)).ToList();
             }
             catch (SqlException ex) when (ex.Number == InvalidObjectNameError)
@@ -161,12 +184,47 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
             }
         }
 
-        public async Task DropAsync(OutboxStreamKey key)
+        public async Task<bool> DropAsync(OutboxStreamKey key)
         {
             await using var connection = await OpenAsync();
 
-            await connection.ExecuteAsync(
-                $"IF OBJECT_ID(N'[dbo].[{key.TableName}]', N'U') IS NOT NULL DROP TABLE [dbo].[{key.TableName}];",
+            return await connection.ExecuteScalarAsync<bool>(
+                $@"IF OBJECT_ID(N'[dbo].[{key.TableName}]', N'U') IS NULL
+                       SELECT CAST(0 AS BIT);
+                   ELSE
+                   BEGIN
+                       DROP TABLE [dbo].[{key.TableName}];
+                       SELECT CAST(1 AS BIT);
+                   END",
+                commandTimeout: CommandTimeoutSeconds);
+        }
+
+        public async Task<bool> DropIfEmptyAsync(OutboxStreamKey key)
+        {
+            await using var connection = await OpenAsync();
+
+            // The exclusive table lock, held to the end of the transaction, makes an insert that comes in meanwhile
+            // wait; once the table is gone that insert fails with "invalid object name" and EnqueueAsync re-creates
+            // the table and inserts again, so no record is dropped with it.
+            return await connection.ExecuteScalarAsync<bool>(
+                $@"SET XACT_ABORT ON;
+                   BEGIN TRANSACTION;
+                   IF OBJECT_ID(N'[dbo].[{key.TableName}]', N'U') IS NULL
+                   BEGIN
+                       COMMIT;
+                       SELECT CAST(0 AS BIT);
+                   END
+                   ELSE IF EXISTS (SELECT 1 FROM [dbo].[{key.TableName}] WITH (TABLOCKX, HOLDLOCK))
+                   BEGIN
+                       COMMIT;
+                       SELECT CAST(0 AS BIT);
+                   END
+                   ELSE
+                   BEGIN
+                       DROP TABLE [dbo].[{key.TableName}];
+                       COMMIT;
+                       SELECT CAST(1 AS BIT);
+                   END",
                 commandTimeout: CommandTimeoutSeconds);
         }
 
@@ -176,7 +234,14 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
 
             try
             {
-                using var command = new SqlCommand("sp_getapplock", connection) { CommandType = CommandType.StoredProcedure };
+                using var command = new SqlCommand("sp_getapplock", connection)
+                {
+                    CommandType = CommandType.StoredProcedure,
+
+                    // Well past the lock timeout, so a lock that isn't released in time shows up as sp_getapplock's
+                    // own -1 result rather than as a client-side command timeout.
+                    CommandTimeout = timeoutMilliseconds / 1000 + CommandTimeoutSeconds,
+                };
                 command.Parameters.Add(new SqlParameter("@Resource", SqlDbType.NVarChar, 255) { Value = key.LockResource });
                 command.Parameters.Add(new SqlParameter("@LockMode", SqlDbType.NVarChar, 32) { Value = "Exclusive" });
                 command.Parameters.Add(new SqlParameter("@LockOwner", SqlDbType.NVarChar, 32) { Value = "Session" });

@@ -41,6 +41,19 @@ namespace CluedIn.Connector.AzureEventHub.Integration.Tests
             return false;
         }
 
+        private static bool IsSqlConfigured()
+        {
+            if (!string.IsNullOrWhiteSpace(SqlConnectionString))
+            {
+                return true;
+            }
+
+#if CLUEDIN_V50
+            Assert.Skip("EVENTHUB_OUTBOX_SQL_CONNECTIONSTRING not set");
+#endif
+            return false;
+        }
+
         private static AzureEventHubConnectorJobData Configuration(int batchSize, int flushIntervalSeconds = 1, int maxMessageSizeKb = 800)
         {
             var properties = EventHubsConnectionStringProperties.Parse(EventHubConnectionString);
@@ -130,7 +143,7 @@ namespace CluedIn.Connector.AzureEventHub.Integration.Tests
             }
 
             var store = new SqlEventHubOutboxStore(SqlConnectionString);
-            var key = new OutboxStreamKey(Guid.NewGuid(), Guid.NewGuid());
+            var key = new OutboxStreamKey(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
             var configuration = Configuration(batchSize: 500, flushIntervalSeconds: 20);
             var drainer = CreateDrainer(store, configuration, key, new EventHubClientPool());
             var since = DateTimeOffset.UtcNow;
@@ -168,7 +181,7 @@ namespace CluedIn.Connector.AzureEventHub.Integration.Tests
             }
             finally
             {
-                await drainer.DropAsync(key);
+                await drainer.DropAsync(key.OrganizationId, key.StreamId);
             }
 
             Assert.Empty(await TablesLikeAsync(key));
@@ -182,7 +195,7 @@ namespace CluedIn.Connector.AzureEventHub.Integration.Tests
                 return;
             }
 
-            var key = new OutboxStreamKey(Guid.NewGuid(), Guid.NewGuid());
+            var key = new OutboxStreamKey(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
             var configuration = Configuration(batchSize: 100, flushIntervalSeconds: 1, maxMessageSizeKb: 50);
             var podA = CreateDrainer(new SqlEventHubOutboxStore(SqlConnectionString), configuration, key, new EventHubClientPool());
             var podB = CreateDrainer(new SqlEventHubOutboxStore(SqlConnectionString), configuration, key, new EventHubClientPool());
@@ -215,7 +228,105 @@ namespace CluedIn.Connector.AzureEventHub.Integration.Tests
             }
             finally
             {
-                await podA.DropAsync(key);
+                await podA.DropAsync(key.OrganizationId, key.StreamId);
+            }
+        }
+
+        [Fact]
+        public async Task SqlStore_ReadsAboutOneMessage_ListsAStreamsTablesPerTarget_AndOnlyDropsEmptyTables()
+        {
+            if (!IsSqlConfigured())
+            {
+                return;
+            }
+
+            var store = new SqlEventHubOutboxStore(SqlConnectionString);
+            var key = new OutboxStreamKey(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+            var otherTarget = key with { ProviderDefinitionId = Guid.NewGuid() };
+            var otherStream = key with { StreamId = Guid.NewGuid() };
+
+            try
+            {
+                // 50 records of 100 bytes (101 with the comma). With a 1024-byte message only rows starting before
+                // byte 1024 - 32 are read: 10 of them (9 fit, plus the one that doesn't).
+                for (var i = 0; i < 50; i++)
+                {
+                    await store.EnqueueAsync(key, Encoding.UTF8.GetBytes(i.ToString("D3") + new string('x', 97)));
+                }
+
+                var rows = await store.ReadAsync(key, 1000, 1024);
+                Assert.Equal(10, rows.Count);
+                Assert.Equal(Enumerable.Range(0, 10).Select(i => i.ToString("D3")), rows.Select(r => Encoding.UTF8.GetString(r.Body, 0, 3)));
+                Assert.Equal(9, CombinedMessage.Chunk(rows, 1000, 1024, r => r.Body.Length).First().Count);
+
+                // The count limit still applies, and a single row bigger than the message is still returned.
+                Assert.Equal(4, (await store.ReadAsync(key, 4, 1024)).Count);
+                Assert.Single(await store.ReadAsync(key, 1000, 50));
+
+                await store.EnqueueAsync(otherTarget, new byte[] { 1 });
+                await store.EnqueueAsync(otherStream, new byte[] { 1 });
+                Assert.Equal(
+                    new[] { key, otherTarget }.OrderBy(k => k.TableName),
+                    (await store.ListAsync(key.OrganizationId, key.StreamId)).OrderBy(k => k.TableName));
+
+                Assert.False(await store.DropIfEmptyAsync(key));
+                Assert.Equal(50, await CountRowsAsync(key));
+
+                await store.DeleteAsync(key, (await store.ReadAsync(key, 1000, int.MaxValue)).Select(r => r.Id).ToList());
+                Assert.True(await store.DropIfEmptyAsync(key));
+                Assert.False(await store.DropIfEmptyAsync(key));
+                Assert.DoesNotContain(key.TableName, await TablesLikeAsync(key));
+
+                // The next record re-creates it.
+                await store.EnqueueAsync(key, new byte[] { 1 });
+                Assert.Equal(1, await CountRowsAsync(key));
+            }
+            finally
+            {
+                Assert.True(await store.DropAsync(key));
+                Assert.False(await store.DropAsync(key));
+                await store.DropAsync(otherTarget);
+                await store.DropAsync(otherStream);
+            }
+        }
+
+        [Fact]
+        public async Task SqlStore_ARecordEnqueuedWhileTheTableIsBeingDropped_IsKept()
+        {
+            if (!IsSqlConfigured())
+            {
+                return;
+            }
+
+            var store = new SqlEventHubOutboxStore(SqlConnectionString);
+            var key = new OutboxStreamKey(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+
+            try
+            {
+                await store.EnqueueAsync(key, new byte[] { 1 });
+                await store.DeleteAsync(key, (await store.ReadAsync(key, 10, int.MaxValue)).Select(r => r.Id).ToList());
+
+                // Hold the same exclusive lock DropIfEmptyAsync takes, so the insert below queues up behind it, then
+                // drop the table and release.
+                await using var connection = new SqlConnection(SqlConnectionString);
+                await connection.OpenAsync();
+                await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+                await connection.ExecuteAsync($"SELECT COUNT(*) FROM [dbo].[{key.TableName}] WITH (TABLOCKX, HOLDLOCK);", transaction: transaction);
+
+                var enqueue = store.EnqueueAsync(key, new byte[] { 2 });
+                await Task.Delay(1000);
+                Assert.False(enqueue.IsCompleted);
+
+                await connection.ExecuteAsync($"DROP TABLE [dbo].[{key.TableName}];", transaction: transaction);
+                await transaction.CommitAsync();
+                await enqueue;
+
+                var rows = await store.ReadAsync(key, 10, int.MaxValue);
+                Assert.Equal(new byte[] { 2 }, Assert.Single(rows).Body);
+            }
+            finally
+            {
+                await store.DropAsync(key);
             }
         }
     }

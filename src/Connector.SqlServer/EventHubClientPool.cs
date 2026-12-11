@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 using Azure.Messaging.EventHubs;
@@ -20,6 +21,19 @@ namespace CluedIn.Connector.AzureEventHub
         // await, so concurrent sends to different clients are unaffected.
         private readonly object _cacheLock = new();
 
+        private readonly Func<string, string, EventHubProducerClient> _createClient;
+
+        public EventHubClientPool()
+            : this((connectionString, name) => new EventHubProducerClient(connectionString, name))
+        {
+        }
+
+        // For tests.
+        internal EventHubClientPool(Func<string, string, EventHubProducerClient> createClient)
+        {
+            _createClient = createClient;
+        }
+
         public async Task SendAsync(AzureEventHubConnectorJobData configuration, IEnumerable<EventData> events)
         {
             var clientKey = (configuration.ConnectionString, configuration.Name);
@@ -29,13 +43,19 @@ namespace CluedIn.Connector.AzureEventHub
             {
                 if (!_cache.TryGetValue(clientKey, out client))
                 {
-                    _cache.Add(clientKey, client = new EventHubProducerClient(configuration.ConnectionString, configuration.Name));
+                    _cache.Add(clientKey, client = _createClient(configuration.ConnectionString, configuration.Name));
                 }
             }
 
             try
             {
                 await client.SendAsync(events);
+            }
+            catch (EventHubsException ex) when (ex.Reason is EventHubsException.FailureReason.MessageSizeExceeded or EventHubsException.FailureReason.ServiceBusy)
+            {
+                // The Event Hub rejected this message (too big, or throttled) - the connection itself is fine. Other
+                // streams may be sending through the same client right now, so it must stay open.
+                throw;
             }
             catch
             {

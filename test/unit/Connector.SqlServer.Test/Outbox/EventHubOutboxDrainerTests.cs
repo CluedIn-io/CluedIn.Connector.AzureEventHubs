@@ -19,7 +19,7 @@ namespace CluedIn.Connector.AzureEventHub.Unit.Tests.Outbox
         private readonly Mock<IOutboxStreamConfigurationProvider> _configurationProvider = new();
         private readonly EventHubOutboxDrainer _sut;
 
-        private readonly OutboxStreamKey _stream = new(Guid.NewGuid(), Guid.NewGuid());
+        private readonly OutboxStreamKey _stream = new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
 
         public EventHubOutboxDrainerTests()
         {
@@ -30,10 +30,10 @@ namespace CluedIn.Connector.AzureEventHub.Unit.Tests.Outbox
         private EventHubOutboxDrainer CreateDrainer() =>
             new(NullLogger.Instance, _store, _configurationProvider.Object, _sender, () => _now);
 
-        private static AzureEventHubConnectorJobData Configuration(int batchSize = 500, int maxMessageSizeKb = 800, int flushIntervalSeconds = 30) => new(new Dictionary<string, object>
+        private static AzureEventHubConnectorJobData Configuration(int batchSize = 500, int maxMessageSizeKb = 800, int flushIntervalSeconds = 30, string hub = "esb-event") => new(new Dictionary<string, object>
         {
             { AzureEventHubConstants.KeyName.ConnectionString, "Endpoint=sb://example.servicebus.windows.net/" },
-            { AzureEventHubConstants.KeyName.Name, "esb-event" },
+            { AzureEventHubConstants.KeyName.Name, hub },
             { AzureEventHubConstants.KeyName.CombineMessages, true },
             { AzureEventHubConstants.KeyName.BatchSize, batchSize },
             { AzureEventHubConstants.KeyName.MaxMessageSizeKb, maxMessageSizeKb },
@@ -208,7 +208,7 @@ namespace CluedIn.Connector.AzureEventHub.Unit.Tests.Outbox
         [Fact]
         public async Task StreamsSharingAnExportTarget_AreNeverMixedInOneMessage()
         {
-            var streamB = new OutboxStreamKey(_stream.OrganizationId, Guid.NewGuid());
+            var streamB = new OutboxStreamKey(_stream.OrganizationId, Guid.NewGuid(), _stream.ProviderDefinitionId);
             var configuration = Configuration(batchSize: 4);
 
             for (var i = 0; i < 4; i++)
@@ -350,26 +350,184 @@ namespace CluedIn.Connector.AzureEventHub.Unit.Tests.Outbox
         }
 
         [Fact]
-        public async Task DrainAndDrop_SendsWhatIsWaitingWithoutWaiting_ThenDropsTheTable()
+        public async Task Archive_SendsWhatIsWaitingWithoutWaiting_ThenDropsTheTable()
         {
-            var configuration = Configuration(batchSize: 500);
-            await EnqueueAsync(_stream, configuration, 3);
+            await EnqueueAsync(_stream, Configuration(batchSize: 500), 3);
+            _configurationProvider.Setup(p => p.GetConfigurationAsync(_stream)).ReturnsAsync(Configuration(batchSize: 500));
 
-            await _sut.DrainAndDropAsync(_stream, configuration);
+            await _sut.ArchiveAsync(_stream.OrganizationId, _stream.StreamId);
 
             Assert.Equal(new[] { 3 }, _sender.MessageCounts);
             Assert.False(_store.TableExists(_stream));
         }
 
         [Fact]
-        public async Task Drop_RemovesTheTableWithoutSending()
+        public async Task Archive_WhenTheEventHubIsDown_KeepsTheRecordsForTheBackgroundDrain()
         {
             await EnqueueAsync(_stream, Configuration(batchSize: 500), 3);
+            _configurationProvider.Setup(p => p.GetConfigurationAsync(_stream)).ReturnsAsync(Configuration(batchSize: 500));
+            _sender.OnSend = _ => throw new EventHubsException(true, "esb-event", "down", EventHubsException.FailureReason.ServiceCommunicationProblem);
 
-            await _sut.DropAsync(_stream);
+            await _sut.ArchiveAsync(_stream.OrganizationId, _stream.StreamId);
+
+            Assert.Equal(3, _store.RowCount(_stream));
+
+            _sender.OnSend = _ => Task.CompletedTask;
+            _now = _now.AddSeconds(31);
+            await PollAsync();
+
+            Assert.Equal(new[] { 3 }, _sender.MessageCounts);
+        }
+
+        [Fact]
+        public async Task Archive_WhenTheConfigurationCantBeLookedUp_KeepsTheRecordsAndDoesNotThrow()
+        {
+            await EnqueueAsync(_stream, Configuration(batchSize: 500), 3);
+            _configurationProvider.Setup(p => p.GetConfigurationAsync(_stream)).ThrowsAsync(new TimeoutException());
+
+            await _sut.ArchiveAsync(_stream.OrganizationId, _stream.StreamId);
+
+            Assert.Equal(3, _store.RowCount(_stream));
+        }
+
+        [Fact]
+        public async Task Archive_WhenARecordArrivesAfterTheLastRead_KeepsTheTable()
+        {
+            await EnqueueAsync(_stream, Configuration(batchSize: 500), 3);
+            _configurationProvider.Setup(p => p.GetConfigurationAsync(_stream)).ReturnsAsync(Configuration(batchSize: 500));
+            _store.BeforeDropIfEmpty = () => _store.EnqueueAsync(_stream, Record("late")).GetAwaiter().GetResult();
+
+            await _sut.ArchiveAsync(_stream.OrganizationId, _stream.StreamId);
+
+            Assert.Equal(new[] { 3 }, _sender.MessageCounts);
+            Assert.Equal(1, _store.RowCount(_stream));
+        }
+
+        [Fact]
+        public async Task RecordsQueuedForAnEarlierExportTarget_GoToThatExportTarget()
+        {
+            // The stream was re-pointed from hub A to hub B while records for A were still waiting.
+            var hubA = _stream;
+            var hubB = _stream with { ProviderDefinitionId = Guid.NewGuid() };
+            await EnqueueAsync(hubA, Configuration(hub: "hub-a"), 3, prefix: "a");
+            await EnqueueAsync(hubB, Configuration(hub: "hub-b"), 2, prefix: "b");
+            _configurationProvider.Setup(p => p.GetConfigurationAsync(hubA)).ReturnsAsync(Configuration(hub: "hub-a"));
+            _configurationProvider.Setup(p => p.GetConfigurationAsync(hubB)).ReturnsAsync(Configuration(hub: "hub-b"));
+
+            await _sut.ArchiveAsync(_stream.OrganizationId, _stream.StreamId);
+
+            Assert.Equal(2, _sender.Sent.Count);
+            Assert.Contains(_sender.Sent, s => s.Configuration.Name == "hub-a" && s.Message["messages"]!.All(m => ((string)m["id"]).StartsWith("a")));
+            Assert.Contains(_sender.Sent, s => s.Configuration.Name == "hub-b" && s.Message["messages"]!.All(m => ((string)m["id"]).StartsWith("b")));
+            Assert.False(_store.TableExists(hubA));
+            Assert.False(_store.TableExists(hubB));
+        }
+
+        [Fact]
+        public async Task Drop_RemovesEveryTableOfTheStreamWithoutSending()
+        {
+            var otherTarget = _stream with { ProviderDefinitionId = Guid.NewGuid() };
+            var otherStream = _stream with { StreamId = Guid.NewGuid() };
+            await EnqueueAsync(_stream, Configuration(batchSize: 500), 3);
+            await EnqueueAsync(otherTarget, Configuration(batchSize: 500), 3);
+            await EnqueueAsync(otherStream, Configuration(batchSize: 500), 3);
+
+            await _sut.DropAsync(_stream.OrganizationId, _stream.StreamId);
 
             Assert.False(_store.TableExists(_stream));
+            Assert.False(_store.TableExists(otherTarget));
+            Assert.True(_store.TableExists(otherStream));
             Assert.Empty(_sender.Sent);
+        }
+
+        [Fact]
+        public async Task AnEmptyTable_IsDroppedOnceItHasBeenIdleForTenMinutes_AndComesBackWithTheNextRecord()
+        {
+            var configuration = Configuration(batchSize: 10);
+            _configurationProvider.Setup(p => p.GetConfigurationAsync(_stream)).ReturnsAsync(configuration);
+            await EnqueueAsync(_stream, configuration, 10);
+            await PollAsync();
+            Assert.Equal(0, _store.RowCount(_stream));
+
+            await PollAsync();
+            _now = _now.AddMinutes(9);
+            await PollAsync();
+            Assert.True(_store.TableExists(_stream));
+
+            _now = _now.AddMinutes(1);
+            await PollAsync();
+            Assert.False(_store.TableExists(_stream));
+
+            await EnqueueAsync(_stream, configuration, 10, prefix: "again");
+            await PollAsync();
+            Assert.Equal(new[] { 10, 10 }, _sender.MessageCounts);
+        }
+
+        [Fact]
+        public async Task ATableThatGetsRecordsAgain_IsNotDroppedAsIdle()
+        {
+            var configuration = Configuration(batchSize: 10);
+            _configurationProvider.Setup(p => p.GetConfigurationAsync(_stream)).ReturnsAsync(configuration);
+            await EnqueueAsync(_stream, configuration, 10);
+            await PollAsync();
+            await PollAsync();
+
+            _now = _now.AddMinutes(9);
+            await EnqueueAsync(_stream, configuration, 1, prefix: "late");
+            await PollAsync();
+            _now = _now.AddMinutes(1);
+            await PollAsync();
+
+            // Ten minutes after it first went empty, but it had a record in between.
+            Assert.True(_store.TableExists(_stream));
+            Assert.Equal(new[] { 10, 1 }, _sender.MessageCounts);
+        }
+
+        [Fact]
+        public async Task TheRetryBackoff_StartsOverOnceAnotherPodHasSentTheRecords()
+        {
+            var configuration = Configuration(batchSize: 10);
+            _configurationProvider.Setup(p => p.GetConfigurationAsync(_stream)).ReturnsAsync(configuration);
+            await EnqueueAsync(_stream, configuration, 10);
+
+            // Fails 5 times on this pod: the next attempt would wait 16s.
+            _sender.OnSend = _ => throw new EventHubsException(true, "esb-event", "down", EventHubsException.FailureReason.ServiceCommunicationProblem);
+            for (var i = 0; i < 5; i++)
+            {
+                await PollAsync();
+                _now = _now.AddMinutes(1);
+            }
+
+            // Another pod sends them.
+            _sender.OnSend = _ => Task.CompletedTask;
+            await PollAsync(CreateDrainer());
+            Assert.Equal(0, _store.RowCount(_stream));
+            await PollAsync();
+
+            // A single new failure here is a first attempt again: retried after 1s, not 32s.
+            await EnqueueAsync(_stream, configuration, 10, prefix: "new");
+            _sender.OnSend = _ => throw new EventHubsException(true, "esb-event", "blip", EventHubsException.FailureReason.ServiceCommunicationProblem);
+            await PollAsync();
+            _sender.OnSend = _ => Task.CompletedTask;
+            _now = _now.AddSeconds(2);
+            await PollAsync();
+
+            Assert.Equal(0, _store.RowCount(_stream));
+        }
+
+        [Fact]
+        public async Task Reads_AreCappedAtAboutOneMessage_NotTheWholeBatchSize()
+        {
+            // 1000 records of ~100 bytes with a 1 KB max message size: about 10 records per message.
+            var configuration = Configuration(batchSize: 1000, maxMessageSizeKb: 1);
+            await EnqueueAsync(_stream, configuration, 1000, padding: 80);
+            _now = _now.AddSeconds(31);
+
+            await PollAsync();
+
+            Assert.Equal(Enumerable.Range(0, 1000).Select(i => $"r{i}"), _sender.AllRecordIds);
+            Assert.All(_sender.Sent, s => Assert.True(s.Bytes <= 1024));
+            Assert.InRange(_store.MaxRowsRead, 1, 11);
         }
 
         [Fact]

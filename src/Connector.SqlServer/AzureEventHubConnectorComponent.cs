@@ -144,72 +144,90 @@ namespace CluedIn.Connector.AzureEventHub
             State = ServiceState.Started;
         }
 
-        // Combined streams queue their records in per-stream outbox tables in the StreamCache database, see
-        // EventHubOutboxDrainer. Without a StreamCache connection string they fall back to the in-memory buffer,
-        // which caps a combined message at AzureEventHubConstants.DefaultFlushSize records.
+        // Combined streams queue their records in outbox tables in the StreamCache database, see
+        // EventHubOutboxDrainer. Without a usable StreamCache connection string they fall back to the in-memory
+        // buffer, which caps a combined message at AzureEventHubConstants.DefaultFlushSize records.
         private void StartOutbox()
         {
-            var connectionStrings = ApplicationContext.System.ConnectionStrings;
-            if (!connectionStrings.ConnectionStringExists(AzureEventHubConstants.StreamCacheConnectionStringKey))
+            try
             {
-                Log.LogWarning("[AzureEventHub] No '{ConnectionStringKey}' connection string is configured. Streams that combine messages will use the in-memory buffer, with at most {FlushSize} records per message.",
-                    AzureEventHubConstants.StreamCacheConnectionStringKey, AzureEventHubConstants.DefaultFlushSize);
-                return;
-            }
-
-            var store = new SqlEventHubOutboxStore(connectionStrings.GetConnectionString(AzureEventHubConstants.StreamCacheConnectionStringKey));
-            var drainer = new EventHubOutboxDrainer(
-                Container.Resolve<ILogger<EventHubOutboxDrainer>>(),
-                store,
-                new OutboxStreamConfigurationProvider(ApplicationContext),
-                new EventHubClientPool());
-
-            Container.Register(Component.For<IEventHubOutbox>().Instance(drainer));
-
-            _removeStreamSubscription = ApplicationContext.System.Events.SubscribeAsync<RemoveStreamEvent>(async removeStreamEvent =>
-            {
-                if (!TryGetStreamKey(removeStreamEvent.EventData, out var key))
+                var connectionStrings = ApplicationContext.System.ConnectionStrings;
+                var connectionString = connectionStrings.ConnectionStringExists(AzureEventHubConstants.StreamCacheConnectionStringKey)
+                    ? connectionStrings.GetConnectionString(AzureEventHubConstants.StreamCacheConnectionStringKey)
+                    : null;
+                if (string.IsNullOrWhiteSpace(connectionString))
                 {
+                    Log.LogWarning("[AzureEventHub] No '{ConnectionStringKey}' connection string is configured. Streams that combine messages will use the in-memory buffer, with at most {FlushSize} records per message.",
+                        AzureEventHubConstants.StreamCacheConnectionStringKey, AzureEventHubConstants.DefaultFlushSize);
                     return;
                 }
 
-                try
-                {
-                    await drainer.DropAsync(key);
-                }
-                catch (Exception ex)
-                {
-                    Log.LogWarning(ex, "[AzureEventHub] Failed to drop the outbox table of removed stream {StreamId}.", key.StreamId);
-                }
-            });
+                var drainer = new EventHubOutboxDrainer(
+                    Container.Resolve<ILogger<EventHubOutboxDrainer>>(),
+                    new SqlEventHubOutboxStore(connectionString),
+                    new OutboxStreamConfigurationProvider(ApplicationContext),
+                    new EventHubClientPool());
 
-            // Same switch the Data Lake connectors use for their background export jobs.
-            if (ConfigurationManagerEx.AppSettings.GetFlag("Streams.Processing.Enabled", true))
+                _removeStreamSubscription = ApplicationContext.System.Events.SubscribeAsync<RemoveStreamEvent>(async removeStreamEvent =>
+                {
+                    try
+                    {
+                        if (TryGetStreamKey(removeStreamEvent.EventData, out var organizationId, out var streamId))
+                        {
+                            await drainer.DropAsync(organizationId, streamId);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.LogWarning(ex, "[AzureEventHub] Failed to drop the outbox tables of a removed stream.");
+                    }
+                });
+
+                // Same switch the Data Lake connectors use for their background export jobs.
+                if (ConfigurationManagerEx.AppSettings.GetFlag("Streams.Processing.Enabled", true))
+                {
+                    _ = Task.Run(() => drainer.RunAsync(TimeSpan.FromMilliseconds(AzureEventHubConstants.OutboxPollIntervalMilliseconds), _stopping.Token));
+                    Log.LogInformation("[AzureEventHub] Outbox drain started.");
+                }
+
+                // Registered last: StoreData only queues records in the outbox once it is registered, so if anything
+                // above fails, combined streams keep using the in-memory buffer instead.
+                Container.Register(Component.For<IEventHubOutbox>().Instance(drainer));
+            }
+            catch (Exception ex)
             {
-                _ = Task.Run(() => drainer.RunAsync(TimeSpan.FromMilliseconds(AzureEventHubConstants.OutboxPollIntervalMilliseconds), _stopping.Token));
-                Log.LogInformation("[AzureEventHub] Outbox drain started.");
+                // A bad StreamCache connection string (or anything else here) must not stop the connector from
+                // starting, and with it every Event Hub stream.
+                _removeStreamSubscription?.Dispose();
+                _removeStreamSubscription = null;
+                _stopping.Cancel();
+
+                Log.LogError(ex, "[AzureEventHub] Could not start the outbox in the '{ConnectionStringKey}' database. Streams that combine messages will use the in-memory buffer, with at most {FlushSize} records per message.",
+                    AzureEventHubConstants.StreamCacheConnectionStringKey, AzureEventHubConstants.DefaultFlushSize);
             }
         }
 
         // RemoveStreamEvent's data is JSON with the organization ("AccountId") and stream ("StreamId") ids.
-        internal static bool TryGetStreamKey(string eventData, out OutboxStreamKey key)
+        internal static bool TryGetStreamKey(string eventData, out Guid organizationId, out Guid streamId)
         {
-            key = null;
+            organizationId = Guid.Empty;
+            streamId = Guid.Empty;
 
             if (!(eventData?.TrimStart().StartsWith("{") ?? false))
             {
                 return false;
             }
 
-            var json = JObject.Parse(eventData);
-            if (!Guid.TryParse(json.Value<string>("AccountId"), out var organizationId)
-                || !Guid.TryParse(json.Value<string>("StreamId"), out var streamId))
+            try
+            {
+                var json = JObject.Parse(eventData);
+                return Guid.TryParse(json.Value<string>("AccountId"), out organizationId)
+                    && Guid.TryParse(json.Value<string>("StreamId"), out streamId);
+            }
+            catch (Exception ex) when (ex is Newtonsoft.Json.JsonException || ex is InvalidCastException || ex is FormatException)
             {
                 return false;
             }
-
-            key = new OutboxStreamKey(organizationId, streamId);
-            return true;
         }
 
         /// <summary>Stops this instance.</summary>

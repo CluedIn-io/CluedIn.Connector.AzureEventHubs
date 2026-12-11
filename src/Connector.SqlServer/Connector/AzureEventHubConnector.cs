@@ -28,7 +28,7 @@ namespace CluedIn.Connector.AzureEventHub.Connector
         // configured - go through this in-memory buffer. Combined streams normally go through the outbox instead.
         private readonly PartitionedBuffer<StreamBufferPartition, EventData> _buffer;
 
-        private readonly EventHubClientPool _clients = new();
+        private IEventHubSender _clients = new EventHubClientPool();
 
         private IEventHubOutbox _outbox;
 
@@ -66,6 +66,13 @@ namespace CluedIn.Connector.AzureEventHub.Connector
         {
             get => _outbox;
             set => _outbox = value;
+        }
+
+        // Settable for tests, so the in-memory buffer doesn't try to reach a real Event Hub.
+        internal IEventHubSender Sender
+        {
+            get => _clients;
+            set => _clients = value;
         }
 
         // The outbox for combined streams, or null if the component hasn't registered one (no StreamCache
@@ -156,24 +163,30 @@ namespace CluedIn.Connector.AzureEventHub.Connector
 
         public override async Task ArchiveContainer(ExecutionContext executionContext, IReadOnlyStreamModel streamModel)
         {
+            // Event Hub has no container to archive; this only concerns streams that combine messages. Records left
+            // over from before a stream stopped combining are sent by the background drain all the same.
+            if (!CombinesMessages(streamModel))
+            {
+                return;
+            }
+
             var outbox = GetOutbox(executionContext);
             if (outbox == null)
             {
                 return;
             }
 
-            var key = new OutboxStreamKey(executionContext.Organization.Id, streamModel.Id);
-            var providerDefinitionId = streamModel.ConnectorProviderDefinitionId;
+            // Records already accepted from the stream queue are sent - each to the export target it was queued
+            // for - before their tables go. ArchiveAsync doesn't throw: archiving must never stop the stream from
+            // being set up, and whatever can't be sent now stays for the background drain.
+            await outbox.ArchiveAsync(executionContext.Organization.Id, streamModel.Id);
+        }
 
-            if (providerDefinitionId == null)
-            {
-                await outbox.DropAsync(key);
-                return;
-            }
+        private static bool CombinesMessages(IReadOnlyStreamModel streamModel)
+        {
+            var properties = streamModel.ConnectorProperties?.ToDictionary(property => property.Key, property => property.Value);
 
-            // Records already accepted from the stream queue are sent before the table goes, rather than lost.
-            var authenticationDetails = await GetAuthenticationDetails(executionContext, providerDefinitionId.Value);
-            await outbox.DrainAndDropAsync(key, BuildConfiguration(authenticationDetails, streamModel.ConnectorProperties));
+            return properties != null && new AzureEventHubConnectorJobData(properties).CombineMessages;
         }
 
         public override async Task RenameContainer(ExecutionContext executionContext, IReadOnlyStreamModel streamModel, string oldContainerName)
@@ -184,9 +197,20 @@ namespace CluedIn.Connector.AzureEventHub.Connector
         public override async Task RemoveContainer(ExecutionContext executionContext, IReadOnlyStreamModel streamModel)
         {
             var outbox = GetOutbox(executionContext);
-            if (outbox != null)
+            if (outbox == null)
             {
-                await outbox.DropAsync(new OutboxStreamKey(executionContext.Organization.Id, streamModel.Id));
+                return;
+            }
+
+            try
+            {
+                await outbox.DropAsync(executionContext.Organization.Id, streamModel.Id);
+            }
+            catch (Exception ex)
+            {
+                // RemoveStreamEvent drops them too, and a table left behind is dropped by the drain once it finds
+                // the stream gone.
+                _logger.LogWarning(ex, "[AzureEventHub] Failed to drop the outbox tables of stream {StreamId}.", streamModel.Id);
             }
         }
 
@@ -264,7 +288,7 @@ namespace CluedIn.Connector.AzureEventHub.Connector
                 {
                     // Combined: append to the stream's outbox and return straight away. EventHubOutboxDrainer packs
                     // and sends it, so this handler doesn't wait for a flush.
-                    await outbox.EnqueueAsync(new OutboxStreamKey(executionContext.Organization.Id, streamModel.Id), configuration, eventData.Body.ToArray());
+                    await outbox.EnqueueAsync(new OutboxStreamKey(executionContext.Organization.Id, streamModel.Id, providerDefinitionId), configuration, eventData.Body.ToArray());
                 }
                 else
                 {
