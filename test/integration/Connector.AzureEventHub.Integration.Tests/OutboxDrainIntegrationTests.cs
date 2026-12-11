@@ -16,43 +16,15 @@ using Xunit;
 
 namespace CluedIn.Connector.AzureEventHub.Integration.Tests
 {
-    // Drains a real SQL Server outbox into a real Event Hub (or the Event Hubs emulator).
-    //
-    // Needs EVENTHUB_OUTBOX_SQL_CONNECTIONSTRING (any database the login can create tables in, e.g. StreamCache)
-    // and EVENTHUB_TESTQUEUE_CONNECTIONSTRING (an Event Hub connection string including EntityPath). Skipped when
-    // the SQL connection string isn't set.
+    // Drains a real SQL Server outbox into a real Event Hub (or the Event Hubs emulator). See OutboxTestEnvironment
+    // for where the SQL Server and Event Hub come from; a test is reported as skipped when one it needs isn't
+    // available.
     public class OutboxDrainIntegrationTests
     {
-        private static string SqlConnectionString => Environment.GetEnvironmentVariable("EVENTHUB_OUTBOX_SQL_CONNECTIONSTRING");
-        private static string EventHubConnectionString => Environment.GetEnvironmentVariable("EVENTHUB_TESTQUEUE_CONNECTIONSTRING");
+        private static string SqlConnectionString => OutboxTestEnvironment.SqlConnectionString;
+        private static string EventHubConnectionString => OutboxTestEnvironment.EventHubConnectionString;
 
         private readonly string _runId = Guid.NewGuid().ToString("N");
-
-        private static bool IsConfigured()
-        {
-            if (!string.IsNullOrWhiteSpace(SqlConnectionString) && !string.IsNullOrWhiteSpace(EventHubConnectionString))
-            {
-                return true;
-            }
-
-#if CLUEDIN_V50
-            Assert.Skip("EVENTHUB_OUTBOX_SQL_CONNECTIONSTRING / EVENTHUB_TESTQUEUE_CONNECTIONSTRING not set");
-#endif
-            return false;
-        }
-
-        private static bool IsSqlConfigured()
-        {
-            if (!string.IsNullOrWhiteSpace(SqlConnectionString))
-            {
-                return true;
-            }
-
-#if CLUEDIN_V50
-            Assert.Skip("EVENTHUB_OUTBOX_SQL_CONNECTIONSTRING not set");
-#endif
-            return false;
-        }
 
         private static AzureEventHubConnectorJobData Configuration(int batchSize, int flushIntervalSeconds = 1, int maxMessageSizeKb = 800)
         {
@@ -72,7 +44,7 @@ namespace CluedIn.Connector.AzureEventHub.Integration.Tests
         private EventHubOutboxDrainer CreateDrainer(IEventHubOutboxStore store, AzureEventHubConnectorJobData configuration, OutboxStreamKey key, EventHubClientPool pool)
         {
             var provider = new Mock<IOutboxStreamConfigurationProvider>();
-            provider.Setup(p => p.GetConfigurationAsync(key)).ReturnsAsync(configuration);
+            provider.Setup(p => p.GetConfigurationAsync(key)).ReturnsAsync(OutboxConfigurationLookup.Found(configuration));
             return new EventHubOutboxDrainer(NullLogger.Instance, store, provider.Object, pool);
         }
 
@@ -134,14 +106,9 @@ namespace CluedIn.Connector.AzureEventHub.Integration.Tests
             return messages.OrderBy(m => (int)m["messages"]![0]!["seq"]).ToList();
         }
 
-        [Fact]
+        [OutboxIntegrationFact(needsEventHub: true)]
         public async Task Burst_IsSentAsFullBatchesInOrder_ThenTheRemainderOnTheInterval_AndTheTableEndsEmpty()
         {
-            if (!IsConfigured())
-            {
-                return;
-            }
-
             var store = new SqlEventHubOutboxStore(SqlConnectionString);
             var key = new OutboxStreamKey(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
             var configuration = Configuration(batchSize: 500, flushIntervalSeconds: 20);
@@ -187,14 +154,9 @@ namespace CluedIn.Connector.AzureEventHub.Integration.Tests
             Assert.Empty(await TablesLikeAsync(key));
         }
 
-        [Fact]
+        [OutboxIntegrationFact(needsEventHub: true)]
         public async Task TwoPodsDrainingTheSameStream_SendEveryRowExactlyOnce()
         {
-            if (!IsConfigured())
-            {
-                return;
-            }
-
             var key = new OutboxStreamKey(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
             var configuration = Configuration(batchSize: 100, flushIntervalSeconds: 1, maxMessageSizeKb: 50);
             var podA = CreateDrainer(new SqlEventHubOutboxStore(SqlConnectionString), configuration, key, new EventHubClientPool());
@@ -232,14 +194,9 @@ namespace CluedIn.Connector.AzureEventHub.Integration.Tests
             }
         }
 
-        [Fact]
+        [OutboxIntegrationFact]
         public async Task SqlStore_ReadsAboutOneMessage_ListsAStreamsTablesPerTarget_AndOnlyDropsEmptyTables()
         {
-            if (!IsSqlConfigured())
-            {
-                return;
-            }
-
             var store = new SqlEventHubOutboxStore(SqlConnectionString);
             var key = new OutboxStreamKey(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
             var otherTarget = key with { ProviderDefinitionId = Guid.NewGuid() };
@@ -290,14 +247,9 @@ namespace CluedIn.Connector.AzureEventHub.Integration.Tests
             }
         }
 
-        [Fact]
+        [OutboxIntegrationFact]
         public async Task SqlStore_ARecordEnqueuedWhileTheTableIsBeingDropped_IsKept()
         {
-            if (!IsSqlConfigured())
-            {
-                return;
-            }
-
             var store = new SqlEventHubOutboxStore(SqlConnectionString);
             var key = new OutboxStreamKey(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
 
@@ -323,6 +275,41 @@ namespace CluedIn.Connector.AzureEventHub.Integration.Tests
 
                 var rows = await store.ReadAsync(key, 10, int.MaxValue);
                 Assert.Equal(new byte[] { 2 }, Assert.Single(rows).Body);
+            }
+            finally
+            {
+                await store.DropAsync(key);
+            }
+        }
+
+        [OutboxIntegrationFact]
+        public async Task SqlStore_DrainLock_IsExclusiveAcrossConnections_AndTheStartupCheckAndLastIdWork()
+        {
+            var store = new SqlEventHubOutboxStore(SqlConnectionString);
+            var otherPod = new SqlEventHubOutboxStore(SqlConnectionString);
+            var key = new OutboxStreamKey(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+
+            await store.CheckAsync();
+
+            try
+            {
+                Assert.Null(await store.GetLastIdAsync(key));
+                await store.EnqueueAsync(key, new byte[] { 1 });
+                await store.EnqueueAsync(key, new byte[] { 2 });
+                var ids = (await store.ReadAsync(key, 10, int.MaxValue)).Select(r => r.Id).ToList();
+                Assert.Equal(ids.Max(), await store.GetLastIdAsync(key));
+
+                await using (var held = await store.TryAcquireDrainLockAsync(key, 0))
+                {
+                    Assert.NotNull(held);
+
+                    // Refused straight away (the APPLOCK_TEST pre-check), and also after waiting.
+                    Assert.Null(await otherPod.TryAcquireDrainLockAsync(key, 0));
+                    Assert.Null(await otherPod.TryAcquireDrainLockAsync(key, 500));
+                }
+
+                await using var afterRelease = await otherPod.TryAcquireDrainLockAsync(key, 0);
+                Assert.NotNull(afterRelease);
             }
             finally
             {

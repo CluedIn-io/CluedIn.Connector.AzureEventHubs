@@ -11,9 +11,15 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
         // sends it later.
         Task EnqueueAsync(OutboxStreamKey key, AzureEventHubConnectorJobData configuration, byte[] body);
 
-        // Sends whatever the stream has waiting, for every export target it has queued records for, ignoring the
-        // batch size and flush interval, and drops each table that ends up empty. A table whose records can't be
-        // sent right now is kept for the background drain to retry. Doesn't throw.
+        // Whether the key's table has records that have been waiting much longer than they should (its Event Hub
+        // can't be reached, its key was rotated, ...). StoreData then ReQueues new records rather than accepting
+        // them, so the stream reports the problem and the backlog doesn't keep growing.
+        bool IsBackedUp(OutboxStreamKey key, AzureEventHubConnectorJobData configuration);
+
+        // Sends what the stream had waiting when it was called, for every export target it has queued records for,
+        // ignoring the batch size and flush interval, and drops each table that ends up empty. A table whose
+        // records can't be sent right now, or that gets more records meanwhile, is kept for the background drain.
+        // Gives up after EventHubOutboxDrainer.ArchiveTimeLimit. Doesn't throw.
         Task ArchiveAsync(Guid organizationId, Guid streamId);
 
         // Drops every outbox table of the stream without sending what is in them (the stream was deleted).

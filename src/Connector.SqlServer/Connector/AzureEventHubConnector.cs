@@ -28,7 +28,7 @@ namespace CluedIn.Connector.AzureEventHub.Connector
         // configured - go through this in-memory buffer. Combined streams normally go through the outbox instead.
         private readonly PartitionedBuffer<StreamBufferPartition, EventData> _buffer;
 
-        private IEventHubSender _clients = new EventHubClientPool();
+        private IEventHubSender _clients = EventHubClientPool.Shared;
 
         private IEventHubOutbox _outbox;
 
@@ -286,9 +286,19 @@ namespace CluedIn.Connector.AzureEventHub.Connector
                 var outbox = configuration.CombineMessages ? GetOutbox(executionContext) : null;
                 if (outbox != null)
                 {
+                    var key = new OutboxStreamKey(executionContext.Organization.Id, streamModel.Id, providerDefinitionId);
+
+                    // While what is already queued can't be sent, don't accept more: ReQueue, as a failed send did
+                    // before records went through the outbox, so the stream reports it and the backlog stays bounded.
+                    if (outbox.IsBackedUp(key, configuration))
+                    {
+                        throw new InvalidOperationException(
+                            $"Records of stream {streamModel.Id} for export target {providerDefinitionId} have been waiting to be sent for over {configuration.FlushIntervalSeconds}s + {EventHubOutboxDrainer.BackedUpAfter}. Check that the Azure Event Hub can be reached; new records are requeued until the backlog is sent.");
+                    }
+
                     // Combined: append to the stream's outbox and return straight away. EventHubOutboxDrainer packs
                     // and sends it, so this handler doesn't wait for a flush.
-                    await outbox.EnqueueAsync(new OutboxStreamKey(executionContext.Organization.Id, streamModel.Id, providerDefinitionId), configuration, eventData.Body.ToArray());
+                    await outbox.EnqueueAsync(key, configuration, eventData.Body.ToArray());
                 }
                 else
                 {

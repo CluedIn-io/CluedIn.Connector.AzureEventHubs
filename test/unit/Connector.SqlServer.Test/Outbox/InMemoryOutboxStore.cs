@@ -123,6 +123,14 @@ namespace CluedIn.Connector.AzureEventHub.Unit.Tests.Outbox
             }
         }
 
+        public Task<long?> GetLastIdAsync(OutboxStreamKey key)
+        {
+            lock (_tables)
+            {
+                return Task.FromResult(_tables.TryGetValue(key, out var rows) && rows.Count > 0 ? rows.Max(r => r.Id) : (long?)null);
+            }
+        }
+
         public Task DeleteAsync(OutboxStreamKey key, IReadOnlyCollection<long> ids)
         {
             lock (_tables)

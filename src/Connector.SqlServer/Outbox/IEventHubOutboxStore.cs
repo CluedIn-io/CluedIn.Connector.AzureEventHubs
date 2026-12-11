@@ -24,6 +24,9 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
         // if there is any). Keeps a read to about one message's worth of bodies.
         Task<IReadOnlyList<OutboxRow>> ReadAsync(OutboxStreamKey key, int maxCount, int maxMessageBytes);
 
+        // The id of the newest waiting row, or null if there are none.
+        Task<long?> GetLastIdAsync(OutboxStreamKey key);
+
         Task DeleteAsync(OutboxStreamKey key, IReadOnlyCollection<long> ids);
 
         // Drops the table whatever it holds. Returns whether there was a table to drop.
@@ -34,7 +37,7 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
         Task<bool> DropIfEmptyAsync(OutboxStreamKey key);
 
         // Takes the table's drain lock, shared by every pod. Returns null if another pod holds it and it wasn't
-        // released within timeoutMilliseconds. Dispose the result to release the lock.
+        // released within timeoutMilliseconds (0: don't wait). Dispose the result to release the lock.
         Task<IAsyncDisposable> TryAcquireDrainLockAsync(OutboxStreamKey key, int timeoutMilliseconds);
     }
 }

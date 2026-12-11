@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 using Azure.Messaging.EventHubs;
 using Azure.Messaging.EventHubs.Producer;
@@ -10,6 +11,10 @@ namespace CluedIn.Connector.AzureEventHub
     // One EventHubProducerClient per physical Event Hub, shared by every stream that sends to it.
     internal sealed class EventHubClientPool : IEventHubSender
     {
+        // The pool both the connector's in-memory buffer and the outbox drain send through, so a pod has one
+        // connection per Event Hub. Closed when the component stops.
+        public static EventHubClientPool Shared { get; } = new();
+
         // Keyed by (ConnectionString, Name) rather than the full AzureEventHubConnectorJobData: those two fields
         // are all that determine which physical Event Hub connection/producer client is needed, so streams that
         // share an export target also share its client. Keying on the full JobData would mean routinely tuning
@@ -51,13 +56,7 @@ namespace CluedIn.Connector.AzureEventHub
             {
                 await client.SendAsync(events);
             }
-            catch (EventHubsException ex) when (ex.Reason is EventHubsException.FailureReason.MessageSizeExceeded or EventHubsException.FailureReason.ServiceBusy)
-            {
-                // The Event Hub rejected this message (too big, or throttled) - the connection itself is fine. Other
-                // streams may be sending through the same client right now, so it must stay open.
-                throw;
-            }
-            catch
+            catch (Exception ex) when (IsConnectionFailure(ex))
             {
                 lock (_cacheLock)
                 {
@@ -82,6 +81,40 @@ namespace CluedIn.Connector.AzureEventHub
                 }
 
                 throw;
+            }
+
+            // Anything else (message too big, throttling, a timeout, cancellation, ...) concerns this one send, not
+            // the connection. Other streams may be sending through the same client right now, so it stays open and
+            // the exception just goes to the caller.
+        }
+
+        // Only a client whose connection is broken is replaced.
+        internal static bool IsConnectionFailure(Exception exception)
+        {
+            return exception is ObjectDisposedException
+                || exception is EventHubsException { Reason: EventHubsException.FailureReason.ClientClosed or EventHubsException.FailureReason.ServiceCommunicationProblem };
+        }
+
+        // Closes every client. A later send opens a new one.
+        public async Task CloseAllAsync()
+        {
+            List<EventHubProducerClient> clients;
+            lock (_cacheLock)
+            {
+                clients = _cache.Values.ToList();
+                _cache.Clear();
+            }
+
+            foreach (var client in clients)
+            {
+                try
+                {
+                    await client.CloseAsync();
+                }
+                catch
+                {
+                    // Best effort on shutdown.
+                }
             }
         }
     }

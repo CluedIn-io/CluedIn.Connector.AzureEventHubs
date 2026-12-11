@@ -45,10 +45,17 @@ namespace CluedIn.Connector.AzureEventHub.Unit.Tests
             [MemberData(nameof(Settings))]
             public void NonNumericOrPaddedInput_IsInvalid(string pattern, int min, int max)
             {
-                foreach (var value in new[] { "", " ", "abc", "1.5", "2 0", "-1", "01", " 5", "5 ", "+5" })
+                foreach (var value in new[] { " ", "abc", "1.5", "2 0", "-1", "01", " 5", "5 ", "+5" })
                 {
                     Assert.True(IsInvalid(pattern, value), $"Pattern should flag '{value}' (range {min}-{max})");
                 }
+            }
+
+            [Theory]
+            [MemberData(nameof(Settings))]
+            public void AnEmptyValue_IsValid_BecauseItMeansTheDefault(string pattern, int min, int max)
+            {
+                Assert.False(IsInvalid(pattern, ""), $"Pattern should accept an empty value (range {min}-{max})");
             }
 
             [Fact]

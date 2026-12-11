@@ -105,10 +105,11 @@ namespace CluedIn.Connector.AzureEventHub
         };
 
         // The UI shows the validation message when the regex MATCHES, so each of these matches anything that is
-        // NOT a whole number in the setting's range (covered by AzureEventHubConstantsTests).
-        internal const string BatchSizeValidationRegex = "^(?!([1-9][0-9]{0,2}|1000)$).*$";
-        internal const string MaxMessageSizeKbValidationRegex = "^(?!([1-9][0-9]{0,2}|1000)$).*$";
-        internal const string FlushIntervalSecondsValidationRegex = "^(?!([1-9][0-9]{0,2}|[1-2][0-9]{3}|3[0-5][0-9]{2}|3600)$).*$";
+        // NOT a whole number in the setting's range (covered by AzureEventHubConstantsTests). All three settings are
+        // optional, so an empty value (meaning the default) doesn't match either.
+        internal const string BatchSizeValidationRegex = "^(?!(|[1-9][0-9]{0,2}|1000)$).*$";
+        internal const string MaxMessageSizeKbValidationRegex = "^(?!(|[1-9][0-9]{0,2}|1000)$).*$";
+        internal const string FlushIntervalSecondsValidationRegex = "^(?!(|[1-9][0-9]{0,2}|[1-2][0-9]{3}|3[0-5][0-9]{2}|3600)$).*$";
 
         public static IEnumerable<Control> Properties = new List<Control>
         {

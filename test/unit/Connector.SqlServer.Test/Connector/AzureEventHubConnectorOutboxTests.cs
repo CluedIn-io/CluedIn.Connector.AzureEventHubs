@@ -76,6 +76,37 @@ namespace CluedIn.Connector.AzureEventHub.Unit.Tests.Connector
         }
 
         [Fact]
+        public async Task CombinedStream_WhoseRecordsAreBackedUp_RequeuesNewRecordsInsteadOfQueuingThem()
+        {
+            _outbox.Setup(o => o.IsBackedUp(new OutboxStreamKey(_context.Context.Organization.Id, _streamId, _providerDefinitionId), It.IsAny<AzureEventHubConnectorJobData>()))
+                .Returns(true);
+
+            var result = await _connector.Object.StoreData(_context.Context, Stream(combine: true), Entity());
+
+            Assert.Equal(SaveResultState.ReQueue, result.State);
+            _outbox.Verify(o => o.EnqueueAsync(It.IsAny<OutboxStreamKey>(), It.IsAny<AzureEventHubConnectorJobData>(), It.IsAny<byte[]>()), Times.Never);
+        }
+
+        [Fact]
+        public async Task RetryUntilSuccessful_RetriesAfterEachFailure_AndStopsWhenCancelled()
+        {
+            var attempts = 0;
+            var failures = new List<int>();
+
+            Assert.True(await AzureEventHubConnectorComponent.RetryUntilSuccessfulAsync(
+                () => ++attempts < 3 ? throw new TimeoutException() : Task.CompletedTask,
+                TimeSpan.FromMilliseconds(1),
+                (_, attempt) => failures.Add(attempt),
+                default));
+            Assert.Equal(new[] { 1, 2 }, failures);
+
+            using var stopping = new System.Threading.CancellationTokenSource();
+            var retrying = AzureEventHubConnectorComponent.RetryUntilSuccessfulAsync(() => throw new TimeoutException(), TimeSpan.FromMinutes(1), (_, _) => { }, stopping.Token);
+            stopping.Cancel();
+            Assert.False(await retrying);
+        }
+
+        [Fact]
         public async Task CombinedStream_OutboxFailure_RequeuesTheRecord()
         {
             _outbox.Setup(o => o.EnqueueAsync(It.IsAny<OutboxStreamKey>(), It.IsAny<AzureEventHubConnectorJobData>(), It.IsAny<byte[]>()))

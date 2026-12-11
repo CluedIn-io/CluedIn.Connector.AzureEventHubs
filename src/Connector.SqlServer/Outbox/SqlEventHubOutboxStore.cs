@@ -161,6 +161,32 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
             }
         }
 
+        public async Task<long?> GetLastIdAsync(OutboxStreamKey key)
+        {
+            await using var connection = await OpenAsync();
+
+            try
+            {
+                return await connection.ExecuteScalarAsync<long?>($"SELECT MAX([Id]) FROM [dbo].[{key.TableName}];", commandTimeout: CommandTimeoutSeconds);
+            }
+            catch (SqlException ex) when (ex.Number == InvalidObjectNameError)
+            {
+                return null;
+            }
+        }
+
+        // Checks at start-up that the database can be reached and the login can create and drop tables, which
+        // EnqueueAsync and the drain need. Throws if not.
+        public async Task CheckAsync()
+        {
+            await using var connection = await OpenAsync();
+
+            var table = $"EventHubOutboxProbe_{Guid.NewGuid():N}";
+            await connection.ExecuteAsync(
+                $"CREATE TABLE [dbo].[{table}] ([Id] INT NOT NULL); DROP TABLE [dbo].[{table}];",
+                commandTimeout: CommandTimeoutSeconds);
+        }
+
         public async Task DeleteAsync(OutboxStreamKey key, IReadOnlyCollection<long> ids)
         {
             if (ids.Count == 0)
@@ -230,6 +256,12 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
 
         public async Task<IAsyncDisposable> TryAcquireDrainLockAsync(OutboxStreamKey key, int timeoutMilliseconds)
         {
+            if (timeoutMilliseconds == 0 && !await IsLockFreeAsync(key))
+            {
+                // Held by another pod: no need to open (and log in on) a dedicated connection just to be refused.
+                return null;
+            }
+
             var connection = await OpenAsync(_lockConnectionString);
 
             try
@@ -263,6 +295,17 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
                 await connection.DisposeAsync();
                 throw;
             }
+        }
+
+        // A cheap check on a pooled connection; the lock can still be taken by someone else right after.
+        private async Task<bool> IsLockFreeAsync(OutboxStreamKey key)
+        {
+            await using var connection = await OpenAsync();
+
+            return await connection.ExecuteScalarAsync<int>(
+                "SELECT APPLOCK_TEST('public', @Resource, 'Exclusive', 'Session');",
+                new { Resource = key.LockResource },
+                commandTimeout: CommandTimeoutSeconds) == 1;
         }
 
         private Task<SqlConnection> OpenAsync() => OpenAsync(_connectionString);
