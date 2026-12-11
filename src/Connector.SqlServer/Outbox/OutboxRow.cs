@@ -4,5 +4,6 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
     // when a stream's flush interval has passed, whatever its own clock says.
     internal sealed record OutboxRow(long Id, byte[] Body, long AgeMilliseconds);
 
-    internal readonly record struct OutboxPeek(int Count, long? OldestAgeMilliseconds);
+    // Count and TotalBytes cover at most the first maxCount waiting rows.
+    internal readonly record struct OutboxPeek(int Count, long TotalBytes, long? OldestAgeMilliseconds);
 }

@@ -146,6 +146,51 @@ namespace CluedIn.Connector.AzureEventHub.Unit.Tests.Outbox
         }
 
         [Fact]
+        public async Task RecordsFillingAMessageBySize_AreSentBeforeTheBatchSizeOrIntervalIsReached()
+        {
+            // 20 records of ~1 KB with a 10 KB max: two full messages by size, far below the batch size of 500.
+            var configuration = Configuration(batchSize: 500, maxMessageSizeKb: 10, flushIntervalSeconds: 3600);
+            await EnqueueAsync(_stream, configuration, 20, padding: 1000);
+
+            await PollAsync();
+
+            Assert.NotEmpty(_sender.Sent);
+            Assert.All(_sender.Sent, s => Assert.True(s.Bytes <= 10_000));
+            // The partial message at the end still waits for more records or the interval.
+            Assert.True(_store.RowCount(_stream) > 0);
+            Assert.Equal(20, _sender.AllRecordIds.Count + _store.RowCount(_stream));
+        }
+
+        [Fact]
+        public async Task ASingleRecordBiggerThanTheMaxMessageSize_IsSentWithoutWaitingForTheInterval()
+        {
+            var configuration = Configuration(batchSize: 500, maxMessageSizeKb: 1, flushIntervalSeconds: 3600);
+            await _sut.EnqueueAsync(_stream, configuration, Record("big", padding: 2000));
+
+            await PollAsync();
+
+            Assert.Equal(new[] { "big" }, _sender.AllRecordIds);
+        }
+
+        [Fact]
+        public async Task AConfigurationFromStoreData_ExpiresSoChangesMadeOnOtherPodsArePickedUp()
+        {
+            // This pod saw StoreData with batch size 500; the stream was then changed to batch size 2 and
+            // its records are now handled by another pod.
+            await _sut.EnqueueAsync(_stream, Configuration(batchSize: 500, flushIntervalSeconds: 3600), Record("r0"));
+            await _store.EnqueueAsync(_stream, Record("r1"));
+            _configurationProvider.Setup(p => p.GetConfigurationAsync(_stream)).ReturnsAsync(Configuration(batchSize: 2, flushIntervalSeconds: 3600));
+
+            await PollAsync();
+            Assert.Empty(_sender.Sent);
+
+            _now = _now.AddMinutes(1);
+            await PollAsync();
+
+            Assert.Equal(new[] { 2 }, _sender.MessageCounts);
+        }
+
+        [Fact]
         public async Task ThreeChangesToOneEntity_AreThreeRecordsInOrder()
         {
             var configuration = Configuration(batchSize: 3);

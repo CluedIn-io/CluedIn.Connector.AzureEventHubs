@@ -22,9 +22,10 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
     // sends them again.
     internal sealed class EventHubOutboxDrainer : IEventHubOutbox
     {
-        // A configuration StoreData passed in is always used; one looked up by the drain itself (no StoreData for
-        // that stream on this pod yet) is refreshed after this long, so changed settings are picked up.
-        private static readonly TimeSpan LookedUpConfigurationLifetime = TimeSpan.FromMinutes(1);
+        // A cached configuration - passed in by StoreData or looked up by the drain itself - is refreshed after
+        // this long. StoreData refreshes it with every record this pod handles, but when a stream's records move
+        // to another pod after its settings or credentials change, this pod must not keep using the old ones.
+        private static readonly TimeSpan ConfigurationLifetime = TimeSpan.FromMinutes(1);
         private static readonly TimeSpan MaxRetryDelay = TimeSpan.FromMinutes(1);
         private const int DrainAndDropLockTimeoutMilliseconds = 30_000;
 
@@ -54,7 +55,7 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
 
         public async Task EnqueueAsync(OutboxStreamKey key, AzureEventHubConnectorJobData configuration, byte[] body)
         {
-            _configurations[key] = new CachedConfiguration(configuration, null);
+            _configurations[key] = new CachedConfiguration(configuration, _utcNow());
 
             await _store.EnqueueAsync(key, body);
         }
@@ -204,10 +205,13 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
             return TimeSpan.FromSeconds(Math.Min(seconds, MaxRetryDelay.TotalSeconds));
         }
 
+        // Due when a full message is waiting - by count, or by size - or the oldest record has waited the interval.
         private static bool IsDue(OutboxPeek peek, AzureEventHubConnectorJobData configuration)
         {
             return peek.Count > 0
-                && (peek.Count >= configuration.BatchSize || peek.OldestAgeMilliseconds >= configuration.FlushIntervalSeconds * 1000L);
+                && (peek.Count >= configuration.BatchSize
+                    || CombinedMessage.WrapperOverheadBytes + peek.TotalBytes + peek.Count > configuration.MaxMessageBytes
+                    || peek.OldestAgeMilliseconds >= configuration.FlushIntervalSeconds * 1000L);
         }
 
         // Must hold the stream's drain lock. Sends full messages for as long as there are full batches waiting;
@@ -234,8 +238,11 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
                 for (var i = 0; i < chunks.Count; i++)
                 {
                     // Every chunk but the last was closed because it was full (by count or by size). The last one
-                    // may just be all that is waiting so far; hold it back for more records unless it is due.
-                    var isFull = i < chunks.Count - 1 || chunks[i].Count >= configuration.BatchSize;
+                    // may just be all that is waiting so far; hold it back for more records unless it is due, or it
+                    // is a single record already over the max message size on its own.
+                    var isFull = i < chunks.Count - 1
+                        || chunks[i].Count >= configuration.BatchSize
+                        || CombinedMessage.WrapperOverheadBytes + chunks[i].Sum(row => row.Body.Length + 1L) > configuration.MaxMessageBytes;
                     if (!isFull && !flushPartial)
                     {
                         break;
@@ -288,8 +295,8 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
 
         private async Task<AzureEventHubConnectorJobData> GetConfigurationAsync(OutboxStreamKey key)
         {
-            if (_configurations.TryGetValue(key, out var cached)
-                && (cached.LookedUpAt == null || _utcNow() - cached.LookedUpAt.Value < LookedUpConfigurationLifetime))
+            var lookupStartedAt = _utcNow();
+            if (_configurations.TryGetValue(key, out var cached) && lookupStartedAt - cached.CachedAt < ConfigurationLifetime)
             {
                 return cached.Configuration;
             }
@@ -298,16 +305,14 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
             if (configuration != null)
             {
                 // Don't overwrite a configuration StoreData passed in while we were looking this one up.
-                _configurations.AddOrUpdate(
-                    key,
-                    _ => new CachedConfiguration(configuration, _utcNow()),
-                    (_, existing) => existing.LookedUpAt == null ? existing : new CachedConfiguration(configuration, _utcNow()));
+                var lookedUp = new CachedConfiguration(configuration, lookupStartedAt);
+                _configurations.AddOrUpdate(key, lookedUp, (_, existing) => existing.CachedAt > lookupStartedAt ? existing : lookedUp);
             }
 
             return configuration;
         }
 
-        private sealed record CachedConfiguration(AzureEventHubConnectorJobData Configuration, DateTimeOffset? LookedUpAt);
+        private sealed record CachedConfiguration(AzureEventHubConnectorJobData Configuration, DateTimeOffset CachedAt);
 
         private sealed record Retry(int Failures, DateTimeOffset NotBefore);
     }

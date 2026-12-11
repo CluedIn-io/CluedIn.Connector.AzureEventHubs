@@ -68,10 +68,11 @@ namespace CluedIn.Connector.AzureEventHub.Unit.Tests.Outbox
             {
                 if (!_tables.TryGetValue(key, out var rows) || rows.Count == 0)
                 {
-                    return Task.FromResult(new OutboxPeek(0, null));
+                    return Task.FromResult(new OutboxPeek(0, 0, null));
                 }
 
-                return Task.FromResult(new OutboxPeek(Math.Min(rows.Count, maxCount), Age(rows[0].EnqueuedAt)));
+                var first = rows.OrderBy(r => r.Id).Take(maxCount).ToList();
+                return Task.FromResult(new OutboxPeek(first.Count, first.Sum(r => (long)r.Body.Length), Age(rows[0].EnqueuedAt)));
             }
         }
 

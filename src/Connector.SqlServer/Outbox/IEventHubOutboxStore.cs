@@ -12,7 +12,7 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
 
         Task<IReadOnlyList<OutboxStreamKey>> ListStreamsAsync();
 
-        // Number of waiting rows, capped at maxCount, and the age of the oldest one. Reads no bodies.
+        // Number and total body size of the first maxCount waiting rows, and the age of the oldest one. Reads no bodies.
         Task<OutboxPeek> PeekAsync(OutboxStreamKey key, int maxCount);
 
         // The oldest waiting rows, in insert order.

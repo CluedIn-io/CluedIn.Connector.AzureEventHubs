@@ -99,19 +99,19 @@ namespace CluedIn.Connector.AzureEventHub.Outbox
             await using var connection = await OpenAsync();
 
             var sql = $@"
-                SELECT COUNT(*) FROM (SELECT TOP (@MaxCount) [Id] FROM [dbo].[{key.TableName}]) AS [Waiting];
+                SELECT COUNT(*) AS [Count], ISNULL(SUM(CAST(DATALENGTH([Body]) AS BIGINT)), 0) AS [TotalBytes] FROM (SELECT TOP (@MaxCount) [Body] FROM [dbo].[{key.TableName}] ORDER BY [Id]) AS [Waiting];
                 SELECT TOP (1) DATEDIFF_BIG(millisecond, [EnqueuedAt], SYSUTCDATETIME()) FROM [dbo].[{key.TableName}] ORDER BY [Id];";
 
             try
             {
                 using var results = await connection.QueryMultipleAsync(sql, new { MaxCount = maxCount }, commandTimeout: CommandTimeoutSeconds);
-                var count = await results.ReadSingleAsync<int>();
+                var waiting = await results.ReadSingleAsync<(int Count, long TotalBytes)>();
                 var oldestAge = await results.ReadSingleOrDefaultAsync<long?>();
-                return new OutboxPeek(count, oldestAge);
+                return new OutboxPeek(waiting.Count, waiting.TotalBytes, oldestAge);
             }
             catch (SqlException ex) when (ex.Number == InvalidObjectNameError)
             {
-                return new OutboxPeek(0, null);
+                return new OutboxPeek(0, 0, null);
             }
         }
 
