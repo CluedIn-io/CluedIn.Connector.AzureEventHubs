@@ -1,3 +1,4 @@
+using System.Linq;
 using System.Text.RegularExpressions;
 using CluedIn.Connector.AzureEventHub;
 using Xunit;
@@ -6,108 +7,63 @@ namespace CluedIn.Connector.AzureEventHub.Unit.Tests
 {
     public class AzureEventHubConstantsTests
     {
-        // -------------------------------------------------------------------------
-        // BuildBatchSizeValidationRegex
-        // The regex is used by the UI to flag INVALID values, so it must:
-        //   • NOT match values inside [min, max]  (valid input ? no error)
-        //   •     MATCH values outside [min, max] (invalid input ? show error)
-        // -------------------------------------------------------------------------
-
-        public class BuildBatchSizeValidationRegexTests
+        // The UI shows a property's validation message when its regex MATCHES, so each regex must:
+        //   - NOT match any whole number inside the setting's range (valid input, no error)
+        //   -     match everything else (out of range or not a whole number, show the error)
+        public class ValidationRegexTests
         {
-            private static bool IsInvalid(string pattern, string value)
-                => Regex.IsMatch(value, pattern);
+            public static TheoryData<string, int, int> Settings => new()
+            {
+                { AzureEventHubConstants.BatchSizeValidationRegex, AzureEventHubConstants.MinBatchSize, AzureEventHubConstants.MaxBatchSize },
+                { AzureEventHubConstants.MaxMessageSizeKbValidationRegex, AzureEventHubConstants.MinMaxMessageSizeKb, AzureEventHubConstants.MaxMaxMessageSizeKb },
+                { AzureEventHubConstants.FlushIntervalSecondsValidationRegex, AzureEventHubConstants.MinFlushIntervalSeconds, AzureEventHubConstants.MaxFlushIntervalSeconds },
+            };
 
-            // -- valid values: lower bound, upper bound, middle --
+            private static bool IsInvalid(string pattern, string value) => Regex.IsMatch(value, pattern);
 
             [Theory]
-            [InlineData(1)]
-            [InlineData(25)]
-            [InlineData(50)]
-            public void ValidValue_DoesNotMatch(int value)
+            [MemberData(nameof(Settings))]
+            public void EveryWholeNumberInRange_IsValid(string pattern, int min, int max)
             {
-                var pattern = AzureEventHubConstants.BuildBatchSizeValidationRegex(1, 50);
-
-                Assert.False(IsInvalid(pattern, value.ToString()),
-                    $"Pattern should not flag valid value {value}");
+                for (var i = min; i <= max; i++)
+                {
+                    Assert.False(IsInvalid(pattern, i.ToString()), $"Pattern should not flag in-range value {i}");
+                }
             }
-
-            // -- invalid values: zero, below min, above max, negative --
 
             [Theory]
-            [InlineData("0")]
-            [InlineData("51")]
-            [InlineData("100")]
-            [InlineData("-1")]
-            public void OutOfRangeInteger_Matches(string value)
+            [MemberData(nameof(Settings))]
+            public void WholeNumbersOutsideTheRange_AreInvalid(string pattern, int min, int max)
             {
-                var pattern = AzureEventHubConstants.BuildBatchSizeValidationRegex(1, 50);
-
-                Assert.True(IsInvalid(pattern, value),
-                    $"Pattern should flag out-of-range value '{value}'");
+                foreach (var value in Enumerable.Range(0, min).Concat(Enumerable.Range(max + 1, 10_000)))
+                {
+                    Assert.True(IsInvalid(pattern, value.ToString()), $"Pattern should flag out-of-range value {value}");
+                }
             }
-
-            // -- invalid values: non-numeric input --
 
             [Theory]
-            [InlineData("")]
-            [InlineData(" ")]
-            [InlineData("abc")]
-            [InlineData("1.5")]
-            [InlineData("2 0")]
-            public void NonNumericInput_Matches(string value)
+            [MemberData(nameof(Settings))]
+            public void NonNumericOrPaddedInput_IsInvalid(string pattern, int min, int max)
             {
-                var pattern = AzureEventHubConstants.BuildBatchSizeValidationRegex(1, 50);
-
-                Assert.True(IsInvalid(pattern, value),
-                    $"Pattern should flag non-numeric value '{value}'");
+                foreach (var value in new[] { " ", "abc", "1.5", "2 0", "-1", "01", " 5", "5 ", "+5" })
+                {
+                    Assert.True(IsInvalid(pattern, value), $"Pattern should flag '{value}' (range {min}-{max})");
+                }
             }
 
-            // -- every integer in [1, 50] is individually valid --
+            [Theory]
+            [MemberData(nameof(Settings))]
+            public void AnEmptyValue_IsValid_BecauseItMeansTheDefault(string pattern, int min, int max)
+            {
+                Assert.False(IsInvalid(pattern, ""), $"Pattern should accept an empty value (range {min}-{max})");
+            }
 
             [Fact]
-            public void AllValuesInRange_NoneMatch()
+            public void DefaultsAreInsideTheirRanges()
             {
-                var pattern = AzureEventHubConstants.BuildBatchSizeValidationRegex(1, 50);
-
-                for (int i = 1; i <= 50; i++)
-                    Assert.False(IsInvalid(pattern, i.ToString()),
-                        $"Pattern should not flag in-range value {i}");
-            }
-
-            // -- custom range: works correctly for ranges other than 1-50 --
-
-            [Theory]
-            [InlineData(5, 10, "5",  false)]
-            [InlineData(5, 10, "10", false)]
-            [InlineData(5, 10, "7",  false)]
-            [InlineData(5, 10, "4",  true)]
-            [InlineData(5, 10, "11", true)]
-            [InlineData(5, 10, "0",  true)]
-            public void CustomRange_BoundaryBehaviour(int min, int max, string value, bool expectInvalid)
-            {
-                var pattern = AzureEventHubConstants.BuildBatchSizeValidationRegex(min, max);
-
-                Assert.Equal(expectInvalid, IsInvalid(pattern, value));
-            }
-
-            // -- the production constants produce a coherent regex --
-
-            [Fact]
-            public void ProductionConstants_RegexIsConsistent()
-            {
-                var pattern = AzureEventHubConstants.BuildBatchSizeValidationRegex(
-                    AzureEventHubConstants.MinBatchSize,
-                    AzureEventHubConstants.DefaultFlushSize);
-
-                // Min is valid
-                Assert.False(IsInvalid(pattern, AzureEventHubConstants.MinBatchSize.ToString()));
-                // Max is valid
-                Assert.False(IsInvalid(pattern, AzureEventHubConstants.DefaultFlushSize.ToString()));
-                // One below min is invalid
-                Assert.True(IsInvalid(pattern, (AzureEventHubConstants.MinBatchSize - 1).ToString()));
-                // One above max is invalid
-                Assert.True(IsInvalid(pattern, (AzureEventHubConstants.DefaultFlushSize + 1).ToString()));
+                Assert.False(IsInvalid(AzureEventHubConstants.BatchSizeValidationRegex, AzureEventHubConstants.DefaultBatchSize.ToString()));
+                Assert.False(IsInvalid(AzureEventHubConstants.MaxMessageSizeKbValidationRegex, AzureEventHubConstants.DefaultMaxMessageSizeKb.ToString()));
+                Assert.False(IsInvalid(AzureEventHubConstants.FlushIntervalSecondsValidationRegex, AzureEventHubConstants.DefaultFlushIntervalSeconds.ToString()));
             }
         }
     }
