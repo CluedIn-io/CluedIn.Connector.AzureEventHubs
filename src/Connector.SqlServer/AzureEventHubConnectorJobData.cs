@@ -17,13 +17,19 @@ namespace CluedIn.Connector.AzureEventHub
             Name = GetValue<string>(configuration, AzureEventHubConstants.KeyName.Name);
             CombineMessages = GetBool(configuration, AzureEventHubConstants.KeyName.CombineMessages, false);
 
-            // Clamped to DefaultFlushSize, the buffer's ceiling (a single flush can never exceed it, though it
-            // may be less - see AzureEventHubConnector's constructor comment and Buffer.AutoAdjustMaxSize), so
-            // batching can only make combined messages smaller than the buffer would otherwise send, never larger.
+            // Out-of-range values (e.g. saved before the UI validation existed) are clamped rather than rejected.
             BatchSize = Math.Clamp(
                 GetPositiveInt(configuration, AzureEventHubConstants.KeyName.BatchSize, AzureEventHubConstants.DefaultBatchSize),
                 AzureEventHubConstants.MinBatchSize,
-                AzureEventHubConstants.DefaultFlushSize);
+                AzureEventHubConstants.MaxBatchSize);
+            MaxMessageSizeKb = Math.Clamp(
+                GetPositiveInt(configuration, AzureEventHubConstants.KeyName.MaxMessageSizeKb, AzureEventHubConstants.DefaultMaxMessageSizeKb),
+                AzureEventHubConstants.MinMaxMessageSizeKb,
+                AzureEventHubConstants.MaxMaxMessageSizeKb);
+            FlushIntervalSeconds = Math.Clamp(
+                GetPositiveInt(configuration, AzureEventHubConstants.KeyName.FlushIntervalSeconds, AzureEventHubConstants.DefaultFlushIntervalSeconds),
+                AzureEventHubConstants.MinFlushIntervalSeconds,
+                AzureEventHubConstants.MaxFlushIntervalSeconds);
         }
 
         public string ConnectionString { get; set; }
@@ -34,9 +40,15 @@ namespace CluedIn.Connector.AzureEventHub
 
         public int BatchSize { get; set; }
 
+        public int MaxMessageSizeKb { get; set; } = AzureEventHubConstants.DefaultMaxMessageSizeKb;
+
+        public int FlushIntervalSeconds { get; set; } = AzureEventHubConstants.DefaultFlushIntervalSeconds;
+
+        public int MaxMessageBytes => MaxMessageSizeKb * 1000;
+
         // Deliberately not the base class's GetValue<T>: that helper throws on a value it can't convert (e.g. an
-        // empty or non-numeric string), whereas these two need to fall back to defaultValue on anything they
-        // can't parse - the exact format the UI posts these two fields in wasn't confirmed when they were added.
+        // empty or non-numeric string), whereas these settings need to fall back to defaultValue on anything they
+        // can't parse - the exact format the UI posts these fields in wasn't confirmed when they were added.
         private static bool TryGetRawConfigValue(IDictionary<string, object> configuration, string key, out object raw)
         {
             return configuration.TryGetValue(key, out raw) && raw != null;
@@ -77,7 +89,9 @@ namespace CluedIn.Connector.AzureEventHub
             return ConnectionString == other.ConnectionString
                 && Name == other.Name
                 && CombineMessages == other.CombineMessages
-                && BatchSize == other.BatchSize;
+                && BatchSize == other.BatchSize
+                && MaxMessageSizeKb == other.MaxMessageSizeKb
+                && FlushIntervalSeconds == other.FlushIntervalSeconds;
         }
 
         public override bool Equals(object obj)
@@ -102,7 +116,7 @@ namespace CluedIn.Connector.AzureEventHub
 
         public override int GetHashCode()
         {
-            return HashCode.Combine(ConnectionString, Name, CombineMessages, BatchSize);
+            return HashCode.Combine(ConnectionString, Name, CombineMessages, BatchSize, MaxMessageSizeKb, FlushIntervalSeconds);
         }
 
         public IDictionary<string, object> ToDictionary()
@@ -111,7 +125,9 @@ namespace CluedIn.Connector.AzureEventHub
                 { AzureEventHubConstants.KeyName.ConnectionString, ConnectionString },
                 { AzureEventHubConstants.KeyName.Name, Name },
                 { AzureEventHubConstants.KeyName.CombineMessages, CombineMessages },
-                { AzureEventHubConstants.KeyName.BatchSize, BatchSize }
+                { AzureEventHubConstants.KeyName.BatchSize, BatchSize },
+                { AzureEventHubConstants.KeyName.MaxMessageSizeKb, MaxMessageSizeKb },
+                { AzureEventHubConstants.KeyName.FlushIntervalSeconds, FlushIntervalSeconds }
             };
         }
     }
